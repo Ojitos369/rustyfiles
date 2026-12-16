@@ -51,6 +51,9 @@ chrono.workspace = true
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rf-linux = { path = "../rf-linux" }
+
 [target.'cfg(windows)'.dependencies]
 rf-win.workspace = true
 rf-elevate = { path = "../rf-elevate" }

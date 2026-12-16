@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+extern crate rf_linux as rf_win;
 //! rustyfiles ve DirectLook'un ortak kodu; iki program da bu kütüphaneyi kullanır.
 
 mod actions;
