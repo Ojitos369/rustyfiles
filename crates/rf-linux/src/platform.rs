@@ -2855,7 +2855,7 @@ pub mod openrules {
     pub fn set_open_alone(_on: bool) {}
     pub fn rules() -> Arc<Vec<OpenRule>> { store().read().clone() }
     pub fn programs_for(_path: &Path) -> Vec<String> { Vec::new() }
-    pub fn open_many(files: Vec<std::path::PathBuf>) {
+    pub fn open_many(files: Vec<std::path::PathBuf>, _sort: rf_core::SortSpec) {
         for f in files {
             let _ = open(&f);
         }
@@ -3050,6 +3050,10 @@ pub mod recycle {
     }
 
     pub struct ShellBin;
+    impl ShellBin {
+        /// Same constructor as the Windows one; the paths are not needed without a shell recycle bin.
+        pub fn new(_paths: &[String]) -> Self { Self }
+    }
     impl crate::organize::Recycler for ShellBin {
         fn can_recycle(&self, _path: &Path) -> bool { false }
         fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
@@ -4032,7 +4036,8 @@ pub mod window {
     pub fn raise_above_owner(_hwnd: isize) {}
     pub fn owner_chain_topmost(_hwnd: isize) -> bool { false }
     pub fn enable(_hwnd: isize) {}
-    pub fn hand_foreground(_owner: isize) {}
+    /// (the window that has the foreground now, whether it was taken): nothing is taken on Linux.
+    pub fn hand_foreground(owner: isize) -> (isize, bool) { (owner, false) }
     pub fn bring_to_front(_hwnd: isize) {}
     pub fn bring_to_front_quietly(_hwnd: isize) {}
     pub fn is_foreground(_hwnd: isize) -> bool { true }

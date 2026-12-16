@@ -350,6 +350,14 @@ pub mod default_fm {
 }
 
 pub mod desktop {
+    /// The Recycle Bin's folders are watched on Windows only: there are none to watch here.
+    pub mod binwatch {
+        pub fn existing_bin_dirs() -> Vec<std::path::PathBuf> { Vec::new() }
+    }
+    /// Explorer's desktop icons are a Windows matter: nothing was hidden, so nothing to show back.
+    pub mod explorer_icons {
+        pub fn show_back_now() -> bool { false }
+    }
     pub mod cover {
         pub fn is_cover(_hwnd: isize) -> bool { false }
         pub fn activate(_hwnd: isize) {}
@@ -983,19 +991,19 @@ pub mod preview_host {
     pub fn is_playable(_path: &Path) -> bool { false }
     pub fn mf_decodes(_codec: &str) -> bool { false }
     pub fn begin_show(_hwnd: isize) -> u64 { 0 }
-    pub fn show_gen(_epoch: u64, _hwnd: isize, _path: &Path, _rect: [i32; 4], _colors: &Colors) -> bool { false }
-    pub fn reposition(_rect: [i32; 4]) {}
+    pub fn show_gen(_epoch: u64, _hwnd: isize, _path: &Path, _rect: RECT, _colors: &Colors) -> bool { false }
+    pub fn reposition(_rect: RECT) {}
     pub fn hide() {}
     pub fn release_paths(_paths: &[std::path::PathBuf], _limit: std::time::Duration) -> bool { true }
     pub fn detach_for_hide() {}
     pub fn detach_from(_hwnd: isize) {}
     pub fn set_media_events(_cb: impl Fn(MediaEvent) + Send + 'static) {}
-    pub fn media_play(_hwnd: isize, _path: &Path, _rect: Option<[i32; 4]>) {}
-    pub fn media_play_from(_hwnd: isize, _path: &Path, _rect: Option<[i32; 4]>, _from: Option<f64>) {}
+    pub fn media_play(_hwnd: isize, _path: &Path, _rect: Option<RECT>) {}
+    pub fn media_play_from(_hwnd: isize, _path: &Path, _rect: Option<RECT>, _from: Option<f64>) {}
     pub fn media_pause() {}
     pub fn media_toggle() -> Option<bool> { None }
     pub fn media_seek(_fraction: f64) {}
-    pub fn media_reposition(_rect: [i32; 4]) {}
+    pub fn media_reposition(_rect: RECT) {}
     pub fn media_state() -> Option<MediaState> { None }
 }
 
@@ -1412,6 +1420,10 @@ pub mod syncroots {
         pub id: String,
         pub name: String,
         pub path: PathBuf,
+    }
+    impl SyncRoot {
+        /// The shell's navigation-pane item exists only on Windows.
+        pub fn shell_item(&self) -> Option<String> { None }
     }
     pub fn list() -> Vec<SyncRoot> { Vec::new() }
     pub fn pinned_folders() -> Vec<SyncRoot> { Vec::new() }

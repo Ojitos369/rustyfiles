@@ -8,23 +8,24 @@ pub static KEEP_ACTIVE_LOOK: AtomicBool = AtomicBool::new(false);
 pub static SMOOTH_SCROLL: AtomicBool = AtomicBool::new(false);
 
 /// Accepted and dropped: the Windows frame colour is set by the window manager here.
-pub fn set_frame_dark(_dark: bool) {}
+/// `None` means the caller has no preference (the same shape as the Windows call).
+pub fn set_frame_dark(_dark: Option<bool>) {}
 
 pub mod dnd_hint {
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    pub const NONE: u8 = 0;
-    pub const COPY: u8 = 1;
-    pub const MOVE: u8 = 2;
-    pub const LINK: u8 = 4;
+    pub const NONE: u32 = 0;
+    pub const COPY: u32 = 1;
+    pub const MOVE: u32 = 2;
+    pub const LINK: u32 = 4;
 
-    static HINT: AtomicU8 = AtomicU8::new(NONE);
+    static HINT: AtomicU32 = AtomicU32::new(NONE);
 
-    pub fn set(bits: u8) {
+    pub fn set(bits: u32) {
         HINT.store(bits, Ordering::Relaxed);
     }
 
-    pub fn allowed() -> u8 {
+    pub fn allowed() -> u32 {
         HINT.load(Ordering::Relaxed)
     }
 
@@ -71,7 +72,23 @@ pub mod hybrid {
     }
 
     /// No GPU device timing exists on Linux (the video helper treats None as "not measured").
-    pub fn gpu_device_ms() -> Option<u64> {
+    pub fn gpu_device_ms() -> Option<u32> {
         None
+    }
+
+    /// What the settings page shows while the renderer runs; nothing is measured on Linux.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Load {
+        pub gpu_percent: Option<f32>,
+        pub cpu_percent: Option<f32>,
+        pub last_frame_ms: f32,
+    }
+
+    pub fn load_snapshot() -> Load {
+        Load::default()
+    }
+
+    pub fn current_backend_label() -> &'static str {
+        "CPU"
     }
 }
