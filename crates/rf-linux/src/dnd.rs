@@ -64,6 +64,7 @@ x11rb::atom_manager! {
         XdndActionCopy,
         XdndActionMove,
         XdndActionLink,
+        _NET_WM_PID,
         TARGETS,
         TIMESTAMP,
         UTF8_STRING,
@@ -425,6 +426,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
     let mut current: Option<TargetState> = None;
     let mut cancelled = false;
     let mut button_released = false;
+    let mut last_sample: (i16, i16, Atom) = (initial_ptr.root_x, initial_ptr.root_y, atoms.XdndActionCopy);
 
     loop {
         // Pipeline pointer + keymap queries so each 8 ms tick costs a single roundtrip.
@@ -459,6 +461,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
             ),
             &atoms,
         );
+        last_sample = (ptr.root_x, ptr.root_y, action);
         let found = find_xdnd_target(&conn, root, ptr.child, ptr.root_x, ptr.root_y, source.id, &atoms);
 
         let target_changed = current.as_ref().map(|s| s.target) != found;
@@ -506,10 +509,10 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
     let mut status_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
     loop {
         let mut holder = Some(st);
-        let waited_on_deferred =
+        let out =
             drain_events(&conn, source.id, &atoms, selection_time, &mut holder, &mut payload, None);
         st = holder.unwrap();
-        if waited_on_deferred {
+        if out.waited_on_deferred {
             status_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
         }
 
@@ -540,13 +543,54 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
     let _ = drain_events(&conn, source.id, &atoms, selection_time, &mut holder, &mut payload, None);
     st = holder.unwrap();
 
+    // WHY: the GPUI window where the press started holds X11's implicit button grab and receives the
+    // physical ButtonRelease first, which runs `cx.active_drag = None` across the whole app before our
+    // XdndDrop arrives. Re-entering XDND on own-process windows after button release resets GPUI's
+    // `xdnd_state` via XdndLeave, triggers a fresh `ConvertSelection` on XdndPosition, and makes GPUI
+    // emit `FileDropEvent::Entered` to restore `cx.active_drag` right before XdndDrop submits it.
+    if is_own_process_target(&conn, root, st.target, &atoms) {
+        let target = st.target;
+        let (fx, fy, faction) = last_sample;
+        send_leave(&conn, source.id, target, &atoms);
+        send_enter(&conn, source.id, target, &offered_types, &atoms);
+        st = TargetState::new(target);
+        send_position(&conn, source.id, target, fx, fy, selection_time, faction, &atoms);
+        st.note_position_sent(fx, fy, faction);
+
+        let mut reenter_served_selection = false;
+        let mut reenter_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
+        loop {
+            let mut holder = Some(st);
+            let out = drain_events(&conn, source.id, &atoms, selection_time, &mut holder, &mut payload, None);
+            st = holder.unwrap();
+            if out.waited_on_deferred {
+                reenter_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
+            }
+            if out.served_data_selection {
+                reenter_served_selection = true;
+            }
+            if (!st.awaiting_status && reenter_served_selection) || Instant::now() >= reenter_deadline {
+                break;
+            }
+            std::thread::sleep(EVENT_STEP);
+        }
+
+        if st.awaiting_status || !st.accepted || !reenter_served_selection {
+            send_leave(&conn, source.id, st.target, &atoms);
+            if let Some(msg) = payload.failed_error() {
+                anyhow::bail!("{msg}");
+            }
+            return Ok(DropEffect(DROPEFFECT_NONE));
+        }
+    }
+
     send_drop(&conn, source.id, st.target, selection_time, &atoms);
 
     let mut finished_effect: Option<DropEffect> = None;
     let mut finish_deadline = Instant::now() + FINISHED_TIMEOUT;
     let mut holder = Some(st);
     while finished_effect.is_none() && Instant::now() < finish_deadline {
-        let waited_on_deferred = drain_events(
+        let out = drain_events(
             &conn,
             source.id,
             &atoms,
@@ -555,7 +599,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
             &mut payload,
             Some(&mut finished_effect),
         );
-        if waited_on_deferred {
+        if out.waited_on_deferred {
             // Do not let a slow archive extraction consume the target's 3-second window to finish.
             finish_deadline = Instant::now() + FINISHED_TIMEOUT;
         }
@@ -696,6 +740,46 @@ fn first_u32_prop(reply: &x11rb::protocol::xproto::GetPropertyReply) -> Option<u
     reply.value32()?.next()
 }
 
+/// Climbs up from `start` toward `root` looking for `_NET_WM_PID` on the client or its top-level ancestor.
+fn window_pid(conn: &RustConnection, root: Window, start: Window, atoms: &XdndAtoms) -> Option<u32> {
+    let mut cur = start;
+    for _ in 0..MAX_TREE_DEPTH {
+        if cur == 0 || cur == root {
+            break;
+        }
+        if let Some(pid) = conn
+            .get_property(false, cur, atoms._NET_WM_PID, AtomEnum::ANY, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| first_u32_prop(&r))
+            .filter(|&p| p != 0)
+        {
+            return Some(pid);
+        }
+        let Some(tree) = conn.query_tree(cur).ok().and_then(|c| c.reply().ok()) else {
+            break;
+        };
+        if tree.parent == 0 || tree.parent == root || tree.parent == cur {
+            break;
+        }
+        cur = tree.parent;
+    }
+    None
+}
+
+fn is_own_process_target(conn: &RustConnection, root: Window, target: Target, atoms: &XdndAtoms) -> bool {
+    let our_pid = std::process::id();
+    if let Some(pid) = window_pid(conn, root, target.window, atoms) {
+        return pid == our_pid;
+    }
+    if target.send_to != target.window {
+        if let Some(pid) = window_pid(conn, root, target.send_to, atoms) {
+            return pid == our_pid;
+        }
+    }
+    false
+}
+
 fn send_client_message(conn: &RustConnection, send_to: Window, event_window: Window, type_: Atom, data: [u32; 5]) {
     let event = ClientMessageEvent {
         response_type: CLIENT_MESSAGE_EVENT,
@@ -747,8 +831,19 @@ fn send_drop(conn: &RustConnection, source: Window, target: Target, timestamp: u
     send_client_message(conn, target.send_to, target.window, atoms.XdndDrop, [source, 0, ts, 0, 0]);
 }
 
-/// Processes all queued X events on our drag connection. Returns `true` if any SelectionRequest
-/// blocked on a deferred payload handle.
+#[derive(Default, Clone, Copy)]
+struct DrainOutcome {
+    waited_on_deferred: bool,
+    served_data_selection: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SelectionOutcome {
+    waited_on_deferred: bool,
+    served_data: bool,
+}
+
+/// Processes all queued X events on our drag connection.
 fn drain_events(
     conn: &RustConnection,
     source: Window,
@@ -757,8 +852,8 @@ fn drain_events(
     current: &mut Option<TargetState>,
     payload: &mut DragPayload,
     mut finished_out: Option<&mut Option<DropEffect>>,
-) -> bool {
-    let mut waited_on_deferred = false;
+) -> DrainOutcome {
+    let mut outcome = DrainOutcome::default();
     loop {
         let ev = match conn.poll_for_event() {
             Ok(Some(e)) => e,
@@ -766,9 +861,9 @@ fn drain_events(
         };
         match ev {
             Event::SelectionRequest(req) => {
-                if handle_selection_request(conn, &req, atoms, selection_time, payload) {
-                    waited_on_deferred = true;
-                }
+                let sel = handle_selection_request(conn, &req, atoms, selection_time, payload);
+                outcome.waited_on_deferred |= sel.waited_on_deferred;
+                outcome.served_data_selection |= sel.served_data;
             }
             Event::ClientMessage(cm) if cm.format == 32 => {
                 let d = cm.data.as_data32();
@@ -814,7 +909,7 @@ fn drain_events(
             _ => {}
         }
     }
-    waited_on_deferred
+    outcome
 }
 
 /// Rejects selection requests stamped before our current drag acquired `XdndSelection` so a late
@@ -831,11 +926,11 @@ fn handle_selection_request(
     atoms: &XdndAtoms,
     selection_time: u32,
     payload: &mut DragPayload,
-) -> bool {
+) -> SelectionOutcome {
     let none = Atom::from(AtomEnum::NONE);
     if req.selection != atoms.XdndSelection || !selection_time_accepts(selection_time, req.time) {
         send_selection_notify(conn, req, none);
-        return false;
+        return SelectionOutcome::default();
     }
     let dest_prop = if req.property == none { req.target } else { req.property };
 
@@ -848,7 +943,7 @@ fn handle_selection_request(
             .and_then(|c| c.check().ok())
             .is_some();
         send_selection_notify(conn, req, if ok { dest_prop } else { none });
-        return false;
+        return SelectionOutcome::default();
     }
     if req.target == atoms.TIMESTAMP {
         let ok = conn
@@ -857,7 +952,7 @@ fn handle_selection_request(
             .and_then(|c| c.check().ok())
             .is_some();
         send_selection_notify(conn, req, if ok { dest_prop } else { none });
-        return false;
+        return SelectionOutcome::default();
     }
 
     let is_uri_list = req.target == atoms.TEXT_URI_LIST;
@@ -867,13 +962,13 @@ fn handle_selection_request(
         || req.target == Atom::from(AtomEnum::STRING);
     if !is_uri_list && !is_plain {
         send_selection_notify(conn, req, none);
-        return false;
+        return SelectionOutcome::default();
     }
 
     let (resolved, waited) = payload.resolve();
     let Ok(paths) = resolved else {
         send_selection_notify(conn, req, none);
-        return waited;
+        return SelectionOutcome { waited_on_deferred: waited, served_data: false };
     };
     let bytes = if is_uri_list {
         crate::uris::uri_list(paths).into_bytes()
@@ -886,7 +981,7 @@ fn handle_selection_request(
         .and_then(|c| c.check().ok())
         .is_some();
     send_selection_notify(conn, req, if ok { dest_prop } else { none });
-    waited
+    SelectionOutcome { waited_on_deferred: waited, served_data: ok }
 }
 
 fn send_selection_notify(conn: &RustConnection, req: &SelectionRequestEvent, property: Atom) {
@@ -1775,6 +1870,128 @@ mod tests {
 
             let _ = conn.destroy_window(win_a);
             let _ = conn.destroy_window(win_b);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_drop_on_own_process_gpui_window_reenters_after_release_to_restore_active_drag() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+            let xdnd_data = conn.intern_atom(false, b"XDND_DATA").unwrap().reply().unwrap().atom;
+
+            // Nest `inner` inside `top_client` (which carries `_NET_WM_PID = std::process::id()`) inside
+            // a WM `frame` so tree climbing is exercised alongside the GPUI state machine.
+            let frame = create_mapped_window(&conn, root, 120, 120, 260, 260);
+            let top_client = create_mapped_window(&conn, frame, 10, 10, 240, 240);
+            let inner = create_mapped_window(&conn, top_client, 10, 10, 220, 220);
+            conn.change_property32(PropMode::REPLACE, top_client, atoms._NET_WM_PID, AtomEnum::CARDINAL, &[std::process::id()])
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.change_property32(PropMode::REPLACE, inner, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            xtest_move(&conn, root, 25, 25);
+            let mut btn = xtest_press(&conn, root);
+
+            let files = vec![PathBuf::from("/tmp/own-gpui/file.rs")];
+            let expected_uris = crate::uris::uri_list(&files);
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 220, 220);
+
+            // Mirror GPUI's X11 client (`gpui-pre-linux/src/linux/x11/client.rs`):
+            // - XdndLeave clears `retrieved` and `active_drag`
+            // - XdndPosition converts `XdndSelection` only when `!retrieved`, then replies XdndStatus
+            // - SelectionNotify reads `XDND_DATA`, sets `active_drag = true`, and marks `retrieved = true`
+            // - Physical ButtonRelease clears `active_drag = false`
+            // - XdndDrop only delivers `on_drop` if `active_drag` is true when it arrives
+            let mut source_win: Window = 0;
+            let mut drag_type: Atom = 0;
+            let mut retrieved = false;
+            let mut active_drag = false;
+            let mut released_button = false;
+            let mut sequence: Vec<&'static str> = Vec::new();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !sequence.contains(&"Drop") {
+                if let Some(ev) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    match ev {
+                        Event::ClientMessage(cm) if cm.window == inner => {
+                            let d = cm.data.as_data32();
+                            if cm.type_ == atoms.XdndEnter {
+                                source_win = d[0];
+                                drag_type = d[2];
+                                sequence.push("Enter");
+                            } else if cm.type_ == atoms.XdndLeave {
+                                retrieved = false;
+                                active_drag = false;
+                                sequence.push("Leave");
+                            } else if cm.type_ == atoms.XdndPosition {
+                                if !retrieved {
+                                    conn.convert_selection(inner, atoms.XdndSelection, drag_type, xdnd_data, d[3])
+                                        .unwrap()
+                                        .check()
+                                        .unwrap();
+                                    sequence.push("Position+Convert");
+                                } else {
+                                    sequence.push("Position");
+                                }
+                                send_status(&conn, inner, source_win, true, atoms.XdndActionCopy, &atoms);
+                            } else if cm.type_ == atoms.XdndDrop {
+                                assert!(active_drag, "active_drag must be restored before XdndDrop arrives");
+                                send_finished(&conn, inner, source_win, true, atoms.XdndActionCopy, &atoms);
+                                retrieved = false;
+                                sequence.push("Drop");
+                            }
+                        }
+                        Event::SelectionNotify(sn) if sn.requestor == inner => {
+                            assert_eq!(sn.property, xdnd_data);
+                            let reply = conn
+                                .get_property(false, inner, xdnd_data, AtomEnum::ANY, 0, 1024)
+                                .unwrap()
+                                .reply()
+                                .unwrap();
+                            assert_eq!(String::from_utf8(reply.value).unwrap(), expected_uris);
+                            retrieved = true;
+                            active_drag = true;
+                            sequence.push("SelectionNotify");
+                            if !released_button {
+                                released_button = true;
+                                xtest_release(&mut btn, root);
+                                // Physical ButtonRelease on the source window clears GPUI's global `cx.active_drag`.
+                                active_drag = false;
+                                sequence.push("PhysicalMouseUp");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            assert_eq!(
+                sequence,
+                vec![
+                    "Enter",
+                    "Position+Convert",
+                    "SelectionNotify",
+                    "PhysicalMouseUp",
+                    "Leave",
+                    "Enter",
+                    "Position+Convert",
+                    "SelectionNotify",
+                    "Drop",
+                ]
+            );
+            assert_eq!(handle.join().unwrap().unwrap(), DropEffect(DROPEFFECT_COPY));
+
+            let _ = conn.destroy_window(inner);
+            let _ = conn.destroy_window(top_client);
+            let _ = conn.destroy_window(frame);
         }
     }
 }
