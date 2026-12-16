@@ -255,7 +255,7 @@ pub mod apppkg {
 pub mod apps {
     use std::path::{Path, PathBuf};
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct App {
         pub name: String,
         pub id: String,

@@ -460,6 +460,12 @@ pub mod dock {
             }
         }
         pub fn set_radius(_r: f32) {}
+        pub const LEFT_CENTRE_SPACE: f32 = 48.0;
+        impl Rect {
+            pub const fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Rect {
+                Rect { left: x, top: y, right: x + w, bottom: y + h }
+            }
+        }
     }
     pub mod magnify {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -499,6 +505,27 @@ pub mod dock {
     }
     pub mod status_order {
         pub const DEFAULT: &[&str] = &[];
+    }
+    pub mod thin {
+        // The Dock's thin rail is Windows only: the pointer never rests on it here.
+        pub const INTENT_SLACK: f32 = 5.0;
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub struct Intent;
+        impl Intent {
+            pub fn inside(&mut self, _now: u64, _x: i32, _y: i32, _slack: i32) -> bool { false }
+            pub fn outside(&mut self) {}
+        }
+    }
+    pub mod fullscreen {
+        pub fn set_ignored_apps(_list: &str) {}
+        pub fn is_capture_overlay(_hwnd: isize) -> bool { false }
+    }
+    pub mod dragkeys {
+        pub fn escape_down() -> bool { false }
+    }
+    pub mod startapps {
+        use crate::apps::App;
+        pub fn launch(_app: &App) -> anyhow::Result<()> { anyhow::bail!("starting apps from the Start page is Windows only") }
     }
 }
 
@@ -660,6 +687,35 @@ pub mod glass {
     pub fn set_freeze_when_behind(_on: bool) {}
     pub fn set_flat_maximized(_on: bool) {}
     pub fn pointer_over(_hwnd: isize) {}
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Shadow {
+        pub opacity: f32,
+        pub dy: f32,
+        pub blur: f32,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct GlassOptions {
+        pub dark: bool,
+        pub radius_px: Option<f32>,
+        pub cut_corners: bool,
+        pub shape: Option<[f32; 4]>,
+        pub shadow: Option<Shadow>,
+    }
+    impl GlassOptions {
+        pub const fn window(dark: bool) -> GlassOptions { GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None } }
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct LensSpec {
+        pub key: u64,
+        pub rect: [f32; 4],
+        pub clip: [f32; 4],
+        pub radius: f32,
+    }
+    pub fn exclude_from_capture(_hwnd: isize, _on: bool) {}
+    pub fn set_lens(_hwnd: isize, _slot: u8, _lens: Option<LensSpec>, _animate: bool) {}
+    pub fn set_rim_cap(_hwnd: isize, _cap: Option<f32>) {}
+    pub fn lift_leftover_exclusion(_hwnd: isize) {}
+    pub fn attach_with(_hwnd: isize, _opts: GlassOptions) -> bool { false }
 }
 
 pub mod hotkey {
@@ -1979,4 +2035,86 @@ pub mod sftp {
     pub fn list(_url: &str) -> std::io::Result<Vec<rf_core::Entry>> {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "SFTP is not implemented on Linux yet"))
     }
+}
+
+pub mod openwith {
+    use std::path::PathBuf;
+
+    // No Debug: ctxmenu::ShellIcon has none here.
+    #[derive(Clone)]
+    pub struct App {
+        pub name: String,
+        pub icon_location: String,
+        pub icon_index: i32,
+        pub icon: Option<crate::ctxmenu::ShellIcon>,
+    }
+
+    pub fn handlers(_ext: &str) -> Vec<App> { Vec::new() }
+    pub fn ext_for_items(_items: &[PathBuf]) -> Option<String> { None }
+    pub fn invoke(_ext: &str, _name: &str, _items: &[PathBuf]) -> anyhow::Result<()> {
+        anyhow::bail!("Open with is Windows only")
+    }
+}
+
+pub mod picker_uia {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum PickerUiaCmd {
+        SetName(String),
+        Accept,
+        Cancel,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct PickerUiaConfig {
+        pub title: String,
+        pub edit_label: String,
+        pub ok_label: String,
+        pub cancel_label: String,
+        pub initial_name: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PickerPart {
+        Name,
+        Accept,
+        Cancel,
+    }
+
+    pub struct PickerUiaHandle;
+
+    impl PickerUiaHandle {
+        pub fn set_name(&self, _name: &str) {}
+        pub fn set_bounds(&self, _part: PickerPart, _rect: (i32, i32, i32, i32)) {}
+    }
+
+    pub fn attach(_hwnd: isize, _cfg: PickerUiaConfig, _on_cmd: impl Fn(PickerUiaCmd) + Send + Sync + 'static) -> Option<PickerUiaHandle> {
+        None
+    }
+}
+
+pub mod cursor_blur {
+    pub const ARG: &str = "--cursor-blur";
+    pub const MIN_LENGTH: u8 = 10;
+    pub const MAX_LENGTH: u8 = 150;
+
+    /// The Windhawk mod's defaults, as in rf-win (the pointer blur is Windows only).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Params {
+        pub opacity: u8,
+        pub length: u8,
+        pub min_speed: u8,
+        pub hide: bool,
+        pub hide_speed: u8,
+        pub blur: bool,
+        pub shake: bool,
+    }
+
+    impl Default for Params {
+        fn default() -> Self {
+            Params { opacity: 50, length: 25, min_speed: 29, hide: true, hide_speed: 30, blur: true, shake: false }
+        }
+    }
+
+    pub fn helper_main() -> i32 { 0 }
+    pub fn restore_if_hidden() {}
 }
