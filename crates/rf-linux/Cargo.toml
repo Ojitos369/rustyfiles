@@ -24,4 +24,4 @@ serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 # (the version gpui's Linux backend already brings: the clipboard's files and drags out of the window speak X11 themselves)
-x11rb = { version = "0.13", features = ["xfixes"] }
+x11rb = { version = "0.13", features = ["xfixes", "xtest"] }

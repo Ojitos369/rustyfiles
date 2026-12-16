@@ -333,7 +333,9 @@ struct SourceWindow<'a> {
 impl Drop for SourceWindow<'_> {
     fn drop(&mut self) {
         let _ = self.conn.destroy_window(self.id);
-        let _ = self.conn.flush();
+        // Sync before closing the X11 connection so the server finishes dispatching any final
+        // XdndLeave/SelectionNotify before teardown.
+        let _ = self.conn.sync();
     }
 }
 
@@ -953,5 +955,499 @@ mod tests {
         assert_eq!(drag_out(0, 0, &[]).unwrap(), DropEffect(0));
         assert_eq!(drag_out_copy_only(0, 0, &[]).unwrap(), DropEffect(0));
         assert!(!our_drag_running());
+    }
+
+    // X11 integration tests below drive a headless Xvfb server using XTEST and must never run against
+    // the user's real display. Run with:
+    //   xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1
+    mod x11_tests {
+        use super::*;
+        use std::sync::{OnceLock, mpsc};
+        use x11rb::protocol::xproto::{
+            BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+            MOTION_NOTIFY_EVENT,
+        };
+        use x11rb::protocol::xtest;
+
+        /// Keeps one X11 connection open for the duration of the test binary so Xvfb does not
+        /// trigger a server reset whenever the client count hits zero between tests.
+        fn connect_xvfb() -> (RustConnection, usize) {
+            static KEEPALIVE: OnceLock<RustConnection> = OnceLock::new();
+            KEEPALIVE.get_or_init(|| RustConnection::connect(None).expect("Xvfb keepalive").0);
+            RustConnection::connect(None).expect("Xvfb connection")
+        }
+
+        struct ButtonGuard<'a> {
+            conn: &'a RustConnection,
+            held: bool,
+        }
+
+        impl Drop for ButtonGuard<'_> {
+            fn drop(&mut self) {
+                if self.held {
+                    let _ = xtest::fake_input(self.conn, BUTTON_RELEASE_EVENT, 1, 0, 0, 0, 0, 0);
+                    let _ = self.conn.flush();
+                }
+            }
+        }
+
+        fn xtest_move(conn: &RustConnection, root: Window, x: i16, y: i16) {
+            xtest::fake_input(conn, MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0).unwrap();
+            conn.flush().unwrap();
+            let _ = conn.query_pointer(root).unwrap().reply();
+        }
+
+        fn xtest_press(conn: &RustConnection, root: Window) -> ButtonGuard<'_> {
+            xtest::fake_input(conn, BUTTON_PRESS_EVENT, 1, 0, 0, 0, 0, 0).unwrap();
+            conn.flush().unwrap();
+            let _ = conn.query_pointer(root).unwrap().reply();
+            ButtonGuard { conn, held: true }
+        }
+
+        fn xtest_release(guard: &mut ButtonGuard<'_>, root: Window) {
+            if guard.held {
+                xtest::fake_input(guard.conn, BUTTON_RELEASE_EVENT, 1, 0, 0, 0, 0, 0).unwrap();
+                guard.conn.flush().unwrap();
+                let _ = guard.conn.query_pointer(root).unwrap().reply();
+                guard.held = false;
+            }
+        }
+
+        fn create_mapped_window(
+            conn: &RustConnection,
+            parent: Window,
+            x: i16,
+            y: i16,
+            w: u16,
+            h: u16,
+        ) -> Window {
+            let win = conn.generate_id().unwrap();
+            let aux = CreateWindowAux::new().override_redirect(1);
+            conn.create_window(0, win, parent, x, y, w, h, 0, WindowClass::INPUT_OUTPUT, 0, &aux)
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.map_window(win).unwrap().check().unwrap();
+            conn.flush().unwrap();
+            win
+        }
+
+        fn wait_until_drag_running(timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if our_drag_running() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        }
+
+        fn poll_event_timeout(conn: &RustConnection, timeout: Duration) -> Option<Event> {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if let Ok(Some(ev)) = conn.poll_for_event() {
+                    return Some(ev);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            None
+        }
+
+        fn send_status(
+            conn: &RustConnection,
+            target: Window,
+            source: Window,
+            accepted: bool,
+            action: Atom,
+            atoms: &XdndAtoms,
+        ) {
+            let flags = u32::from(accepted);
+            send_client_message(conn, source, source, atoms.XdndStatus, [target, flags, 0, 0, action]);
+        }
+
+        fn send_finished(
+            conn: &RustConnection,
+            target: Window,
+            source: Window,
+            accepted: bool,
+            action: Atom,
+            atoms: &XdndAtoms,
+        ) {
+            let flags = u32::from(accepted);
+            send_client_message(conn, source, source, atoms.XdndFinished, [target, flags, action, 0, 0]);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_drag_out_delivers_uri_list_and_returns_copy_effect() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+            let xdnd_data = conn.intern_atom(false, b"XDND_DATA").unwrap().reply().unwrap().atom;
+
+            let target = create_mapped_window(&conn, root, 200, 200, 200, 200);
+            conn.change_property32(PropMode::REPLACE, target, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            // Press button 1 outside the target window.
+            xtest_move(&conn, root, 40, 40);
+            let mut btn = xtest_press(&conn, root);
+
+            let files = vec![PathBuf::from("/tmp/rf-dnd one.txt"), PathBuf::from("/tmp/rf-dnd-two.png")];
+            let expected_uris = crate::uris::uri_list(&files);
+            let files_for_drag = files.clone();
+
+            assert!(!our_drag_running());
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files_for_drag));
+            assert!(wait_until_drag_running(Duration::from_secs(2)), "our_drag_running must be true during drag");
+
+            // Move pointer into the XdndAware target.
+            xtest_move(&conn, root, 280, 280);
+
+            let mut got_enter = false;
+            let mut got_position = false;
+            let mut got_drop = false;
+            let mut source_win: Window = 0;
+            let mut drop_ts: u32 = 0;
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !got_drop {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        got_enter = true;
+                        source_win = d[0];
+                        assert_eq!(d[1] >> 24, 5, "negotiated version must be 5");
+                        assert_eq!(d[2], atoms.TEXT_URI_LIST, "text/uri-list must be first for GPUI");
+                    } else if cm.type_ == atoms.XdndPosition {
+                        got_position = true;
+                        assert_eq!(d[0], source_win);
+                        send_status(&conn, target, source_win, true, atoms.XdndActionCopy, &atoms);
+                        // Release button 1 once the target has acknowledged the position.
+                        xtest_release(&mut btn, root);
+                    } else if cm.type_ == atoms.XdndDrop {
+                        got_drop = true;
+                        drop_ts = d[2];
+                    }
+                }
+            }
+            assert!(got_enter, "target must receive XdndEnter");
+            assert!(got_position, "target must receive XdndPosition");
+            assert!(got_drop, "target must receive XdndDrop");
+
+            // Request text/uri-list from XdndSelection and verify the exact payload.
+            conn.convert_selection(target, atoms.XdndSelection, atoms.TEXT_URI_LIST, xdnd_data, drop_ts)
+                .unwrap()
+                .check()
+                .unwrap();
+            let mut got_selection = false;
+            let sel_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < sel_deadline {
+                if let Some(Event::SelectionNotify(sn)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    assert_eq!(sn.property, xdnd_data, "selection conversion must succeed");
+                    let reply = conn
+                        .get_property(true, target, xdnd_data, AtomEnum::ANY, 0, 65536)
+                        .unwrap()
+                        .reply()
+                        .unwrap();
+                    let text = String::from_utf8(reply.value).unwrap();
+                    assert_eq!(text, expected_uris);
+                    got_selection = true;
+                    break;
+                }
+            }
+            assert!(got_selection, "target must receive SelectionNotify");
+
+            send_finished(&conn, target, source_win, true, atoms.XdndActionCopy, &atoms);
+
+            let result = handle.join().unwrap().unwrap();
+            assert_eq!(result, DropEffect(DROPEFFECT_COPY));
+            assert!(!our_drag_running(), "our_drag_running must be false after drag ends");
+            let _ = conn.destroy_window(target);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_drop_outside_any_target_returns_zero() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+
+            xtest_move(&conn, root, 25, 25);
+            let mut btn = xtest_press(&conn, root);
+
+            let files = vec![PathBuf::from("/tmp/outside.txt")];
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 60, 60);
+            std::thread::sleep(Duration::from_millis(30));
+            xtest_release(&mut btn, root);
+
+            let result = handle.join().unwrap().unwrap();
+            assert_eq!(result, DropEffect(DROPEFFECT_NONE));
+            assert!(!our_drag_running());
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_returns_zero_when_button_is_not_held() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            xtest_move(&conn, root, 20, 20);
+            let files = vec![PathBuf::from("/tmp/not-held.txt")];
+            assert_eq!(drag_out(0, 0, &files).unwrap(), DropEffect(DROPEFFECT_NONE));
+            assert!(!our_drag_running());
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_descends_wm_frame_and_serves_gpui_style_selection_during_position() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+            let xdnd_data = conn.intern_atom(false, b"XDND_DATA").unwrap().reply().unwrap().atom;
+
+            // Outer WM frame has no XdndAware; inner client window declares XdndAware=5.
+            let frame = create_mapped_window(&conn, root, 120, 120, 240, 240);
+            let inner = create_mapped_window(&conn, frame, 20, 20, 200, 200);
+            conn.change_property32(PropMode::REPLACE, inner, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            xtest_move(&conn, root, 30, 30);
+            let mut btn = xtest_press(&conn, root);
+
+            let files = vec![PathBuf::from("/tmp/framed/doc.pdf")];
+            let expected_uris = crate::uris::uri_list(&files);
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            // Move inside the nested client window (frame 120 + inner 20 + 60 = 200).
+            xtest_move(&conn, root, 200, 200);
+
+            let mut source_win: Window = 0;
+            let mut got_selection = false;
+            let mut got_drop = false;
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !got_drop {
+                if let Some(ev) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    match ev {
+                        Event::ClientMessage(cm) if cm.window == inner => {
+                            let d = cm.data.as_data32();
+                            if cm.type_ == atoms.XdndEnter {
+                                source_win = d[0];
+                            } else if cm.type_ == atoms.XdndPosition && !got_selection {
+                                // GPUI calls convert_selection on XdndPosition before XdndDrop.
+                                conn.convert_selection(inner, atoms.XdndSelection, atoms.TEXT_URI_LIST, xdnd_data, d[3])
+                                    .unwrap()
+                                    .check()
+                                    .unwrap();
+                                send_status(&conn, inner, source_win, true, atoms.XdndActionCopy, &atoms);
+                            } else if cm.type_ == atoms.XdndDrop {
+                                got_drop = true;
+                                send_finished(&conn, inner, source_win, true, atoms.XdndActionCopy, &atoms);
+                            }
+                        }
+                        Event::SelectionNotify(sn) if sn.requestor == inner => {
+                            assert_eq!(sn.property, xdnd_data);
+                            let reply = conn
+                                .get_property(true, inner, xdnd_data, AtomEnum::ANY, 0, 65536)
+                                .unwrap()
+                                .reply()
+                                .unwrap();
+                            assert_eq!(String::from_utf8(reply.value).unwrap(), expected_uris);
+                            got_selection = true;
+                            xtest_release(&mut btn, root);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(got_selection, "GPUI-style target must receive selection during drag");
+            assert!(got_drop, "nested client window must receive XdndDrop");
+            assert_eq!(handle.join().unwrap().unwrap(), DropEffect(DROPEFFECT_COPY));
+            let _ = conn.destroy_window(inner);
+            let _ = conn.destroy_window(frame);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_escape_cancels_drag_and_sends_leave() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+            let esc = *find_escape_keycodes(&conn).first().expect("Xvfb keymap must define Escape");
+
+            let target = create_mapped_window(&conn, root, 180, 180, 200, 200);
+            conn.change_property32(PropMode::REPLACE, target, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            xtest_move(&conn, root, 30, 30);
+            let mut btn = xtest_press(&conn, root);
+
+            let files = vec![PathBuf::from("/tmp/cancel-me.txt")];
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 250, 250);
+
+            let mut source_win: Window = 0;
+            let mut got_leave = false;
+            let mut got_drop = false;
+            let mut pressed_esc = false;
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !got_leave {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        source_win = d[0];
+                    } else if cm.type_ == atoms.XdndPosition && !pressed_esc {
+                        send_status(&conn, target, source_win, true, atoms.XdndActionCopy, &atoms);
+                        // Press Escape while button 1 is still down.
+                        xtest::fake_input(&conn, KEY_PRESS_EVENT, esc, 0, 0, 0, 0, 0).unwrap();
+                        conn.flush().unwrap();
+                        pressed_esc = true;
+                    } else if cm.type_ == atoms.XdndLeave {
+                        got_leave = true;
+                    } else if cm.type_ == atoms.XdndDrop {
+                        got_drop = true;
+                    }
+                }
+            }
+            if pressed_esc {
+                let _ = xtest::fake_input(&conn, KEY_RELEASE_EVENT, esc, 0, 0, 0, 0, 0);
+                let _ = conn.flush();
+            }
+            xtest_release(&mut btn, root);
+
+            assert!(got_leave, "Escape must send XdndLeave to current target");
+            assert!(!got_drop, "cancelled drag must not send XdndDrop");
+            assert_eq!(handle.join().unwrap().unwrap(), DropEffect(DROPEFFECT_NONE));
+            let _ = conn.destroy_window(target);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_deferred_drag_waits_for_payload_on_drop_and_propagates_errors() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+            let xdnd_data = conn.intern_atom(false, b"XDND_DATA").unwrap().reply().unwrap().atom;
+
+            let target = create_mapped_window(&conn, root, 200, 200, 200, 200);
+            conn.change_property32(PropMode::REPLACE, target, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            // 1. Success path: extraction finishes only after XdndDrop arrives.
+            let (tx, rx) = mpsc::channel::<anyhow::Result<Vec<PathBuf>>>();
+            let worker = std::thread::spawn(move || rx.recv().unwrap());
+
+            xtest_move(&conn, root, 40, 40);
+            let mut btn = xtest_press(&conn, root);
+            let drag = std::thread::spawn(move || drag_out_deferred(0, 0, worker));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 260, 260);
+            let mut source_win: Window = 0;
+            let mut drop_ts = 0;
+            let mut dropped = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !dropped {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        source_win = d[0];
+                    } else if cm.type_ == atoms.XdndPosition {
+                        send_status(&conn, target, source_win, true, atoms.XdndActionCopy, &atoms);
+                        xtest_release(&mut btn, root);
+                    } else if cm.type_ == atoms.XdndDrop {
+                        drop_ts = d[2];
+                        dropped = true;
+                    }
+                }
+            }
+            assert!(dropped, "deferred drag must start and drop before extraction finishes");
+
+            let extracted = vec![PathBuf::from("/tmp/from-zip/item.txt")];
+            let expected = crate::uris::uri_list(&extracted);
+            conn.convert_selection(target, atoms.XdndSelection, atoms.TEXT_URI_LIST, xdnd_data, drop_ts)
+                .unwrap()
+                .check()
+                .unwrap();
+            tx.send(Ok(extracted)).unwrap();
+
+            let mut got_data = false;
+            let sel_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < sel_deadline {
+                if let Some(Event::SelectionNotify(sn)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    assert_eq!(sn.property, xdnd_data);
+                    let reply = conn.get_property(true, target, xdnd_data, AtomEnum::ANY, 0, 65536).unwrap().reply().unwrap();
+                    assert_eq!(String::from_utf8(reply.value).unwrap(), expected);
+                    got_data = true;
+                    break;
+                }
+            }
+            assert!(got_data);
+            send_finished(&conn, target, source_win, true, atoms.XdndActionCopy, &atoms);
+            assert_eq!(drag.join().unwrap().unwrap(), DropEffect(DROPEFFECT_COPY));
+
+            // 2. Failure path: extraction error replies with property NONE and returns Err.
+            let worker_err = std::thread::spawn(|| -> anyhow::Result<Vec<PathBuf>> {
+                anyhow::bail!("archive read failed")
+            });
+            xtest_move(&conn, root, 40, 40);
+            let mut btn2 = xtest_press(&conn, root);
+            let drag2 = std::thread::spawn(move || drag_out_deferred(0, 0, worker_err));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 260, 260);
+            let mut source_win2: Window = 0;
+            let mut drop_ts2 = 0;
+            let mut dropped2 = false;
+            let deadline2 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline2 && !dropped2 {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        source_win2 = d[0];
+                    } else if cm.type_ == atoms.XdndPosition {
+                        send_status(&conn, target, source_win2, true, atoms.XdndActionCopy, &atoms);
+                        xtest_release(&mut btn2, root);
+                    } else if cm.type_ == atoms.XdndDrop {
+                        drop_ts2 = d[2];
+                        dropped2 = true;
+                    }
+                }
+            }
+            assert!(dropped2);
+            conn.convert_selection(target, atoms.XdndSelection, atoms.TEXT_URI_LIST, xdnd_data, drop_ts2)
+                .unwrap()
+                .check()
+                .unwrap();
+            let mut got_none = false;
+            let sel_deadline2 = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < sel_deadline2 {
+                if let Some(Event::SelectionNotify(sn)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    assert_eq!(sn.property, Atom::from(AtomEnum::NONE), "failed extraction must reply with NONE");
+                    got_none = true;
+                    break;
+                }
+            }
+            assert!(got_none);
+            send_finished(&conn, target, source_win2, false, 0, &atoms);
+            let err = drag2.join().unwrap().unwrap_err();
+            assert!(err.to_string().contains("archive read failed"), "unexpected error: {err:#}");
+            let _ = conn.destroy_window(target);
+        }
     }
 }
