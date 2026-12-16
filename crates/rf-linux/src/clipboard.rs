@@ -37,6 +37,8 @@ pub enum Content {
 
 /// How long a caller waits for the clipboard thread (an owner that never answers must not hang a copy or a paste).
 const LIMIT: Duration = Duration::from_secs(2);
+/// Total deadline for an INCR transfer so a trickling owner cannot stall the clipboard thread indefinitely.
+const INCR_LIMIT: Duration = Duration::from_secs(10);
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 static HAS_FILES: AtomicBool = AtomicBool::new(false);
@@ -169,6 +171,27 @@ fn pick_files(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) 
     Some((paths, if cut { Transfer::Move } else { Transfer::Copy }))
 }
 
+/// Reads files together with a clipboard generation snapshot `(seq, owner)`. If the clipboard changes mid-read
+/// (e.g. between `text/uri-list` and `application/x-kde-cutselection`), retries once so a newer cut marker is never
+/// paired with older copied paths; if it still changes on the retry, falls back to Copy instead of risking a Move.
+fn read_files_consistent<S, T: PartialEq>(
+    state: &mut S,
+    mut snapshot: impl FnMut(&S) -> T,
+    mut read_once: impl FnMut(&mut S) -> Option<(Vec<PathBuf>, Transfer)>,
+) -> Option<(Vec<PathBuf>, Transfer)> {
+    for attempt in 0..2 {
+        let before = snapshot(state);
+        let result = read_once(state);
+        if snapshot(state) == before {
+            return result;
+        }
+        if attempt == 1 {
+            return result.map(|(paths, _)| (paths, Transfer::Copy));
+        }
+    }
+    None
+}
+
 fn pick_content(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Content> {
     for f in [UTF8, TEXT_PLAIN] {
         if formats.contains(&f)
@@ -194,7 +217,23 @@ fn publish(formats: &[&str]) {
 // The thread
 // ---------------------------------------------------------------------------------------------------------------------
 
-type Job = Box<dyn FnOnce(&mut Worker) + Send>;
+struct Job {
+    deadline: Instant,
+    run: Box<dyn FnOnce(&mut Worker) + Send>,
+}
+
+impl Job {
+    fn new(deadline: Instant, f: impl FnOnce(&mut Worker) + Send + 'static) -> Self {
+        Self { deadline, run: Box::new(f) }
+    }
+
+    /// Runs the job only if its caller has not already timed out waiting for it.
+    fn run_if_fresh(self, w: &mut Worker) {
+        if Instant::now() < self.deadline {
+            (self.run)(w);
+        }
+    }
+}
 
 enum Msg {
     Job(Job),
@@ -217,12 +256,14 @@ fn worker() -> &'static Sender<Msg> {
 /// Runs `f` on the clipboard thread and waits for it, at most `LIMIT`.
 fn call<R: Send + 'static>(f: impl FnOnce(&mut Worker) -> R + Send + 'static) -> anyhow::Result<R> {
     let (tx, rx) = mpsc::channel();
+    let deadline = Instant::now() + LIMIT;
     worker()
-        .send(Msg::Job(Box::new(move |w| {
+        .send(Msg::Job(Job::new(deadline, move |w| {
             let _ = tx.send(f(w));
         })))
         .map_err(|_| anyhow::anyhow!("clipboard thread is gone"))?;
-    rx.recv_timeout(LIMIT).map_err(|_| anyhow::anyhow!("the clipboard did not answer"))
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| anyhow::anyhow!("the clipboard did not answer"))
 }
 
 fn bump() {
@@ -283,11 +324,11 @@ impl Worker {
                 w.refresh();
             }
             if let Some(job) = (!w.later.is_empty()).then(|| w.later.remove(0)) {
-                job(&mut w);
+                job.run_if_fresh(&mut w);
                 continue;
             }
             match w.rx.recv() {
-                Ok(Msg::Job(job)) => job(&mut w),
+                Ok(Msg::Job(job)) => job.run_if_fresh(&mut w),
                 Ok(Msg::Event(e)) => w.handle(e),
                 Err(_) => return,
             }
@@ -393,15 +434,33 @@ impl Worker {
         publish(&formats);
     }
 
+    fn clipboard_snapshot(&self) -> (u32, Option<Window>) {
+        let owner = self
+            .x
+            .as_ref()
+            .and_then(|x| x.conn.get_selection_owner(x.atoms.CLIPBOARD).ok()?.reply().ok())
+            .map(|r| r.owner);
+        (SEQ.load(Ordering::SeqCst), owner)
+    }
+
     fn get_files(&mut self) -> Option<(Vec<PathBuf>, Transfer)> {
         if self.x.is_none() {
-            return wl::formats().map_or_else(|| self.ours_files(), |f| pick_files(&f, wl::read));
+            return self.get_files_no_x(wl::formats(), wl::read);
         }
         if self.ours.is_some() {
             return self.ours_files();
         }
-        let formats = self.formats(LIMIT);
-        pick_files(&formats, |f| self.read(f))
+        read_files_consistent(self, Worker::clipboard_snapshot, |w| {
+            if w.ours.is_some() {
+                return w.ours_files();
+            }
+            let formats = w.formats(LIMIT);
+            pick_files(&formats, |f| w.read(f))
+        })
+    }
+
+    fn get_files_no_x(&self, formats: Option<Vec<&'static str>>, read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<(Vec<PathBuf>, Transfer)> {
+        formats.map_or_else(|| self.ours_files(), |f| pick_files(&f, read))
     }
 
     fn ours_files(&self) -> Option<(Vec<PathBuf>, Transfer)> {
@@ -442,6 +501,10 @@ impl Worker {
 
     /// Asks the clipboard's owner for `target` and reads the answer, in pieces (INCR) when it is large.
     fn convert(&mut self, target: Atom, limit: Duration) -> Option<(Atom, Vec<u8>)> {
+        self.convert_with_incr_limit(target, limit, INCR_LIMIT)
+    }
+
+    fn convert_with_incr_limit(&mut self, target: Atom, limit: Duration, incr_limit: Duration) -> Option<(Atom, Vec<u8>)> {
         let x = self.x.as_ref()?;
         let (conn, win, prop) = (x.conn.clone(), x.win, x.atoms.RF_CLIP);
         let (clipboard, incr) = (x.atoms.CLIPBOARD, x.atoms.INCR);
@@ -461,10 +524,13 @@ impl Worker {
             return Some((reply.type_, reply.value));
         }
         // INCR: the owner writes the data in pieces, each after we delete the last one, and ends with an empty one.
+        // Bound the whole transfer by `incr_limit` so a trickling owner cannot reset the timeout forever.
         let _ = conn.flush();
+        let incr_end = Instant::now() + incr_limit;
         let mut data = Vec::new();
         loop {
-            self.wait(limit, |_, e| matches!(e, Event::PropertyNotify(p) if p.window == win && p.atom == prop && p.state == Property::NEW_VALUE))?;
+            let left = incr_end.checked_duration_since(Instant::now())?;
+            self.wait(left.min(limit), |_, e| matches!(e, Event::PropertyNotify(p) if p.window == win && p.atom == prop && p.state == Property::NEW_VALUE))?;
             let part = conn.get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()?;
             if part.value.is_empty() {
                 return Some((part.type_, data));
@@ -619,12 +685,19 @@ mod wl {
         }
     }
 
-    /// The formats we know among what the clipboard offers; `None` without wl-paste.
+    /// The formats we know among what the clipboard offers; `None` when wl-paste is missing or fails (e.g. no compositor).
     pub(super) fn formats() -> Option<Vec<&'static str>> {
         if !crate::on_path("wl-paste") {
             return None;
         }
-        let list = String::from_utf8_lossy(&run(Command::new("wl-paste").arg("--list-types")).unwrap_or_default()).into_owned();
+        let mut cmd = Command::new("wl-paste");
+        cmd.arg("--list-types");
+        formats_from(&mut cmd)
+    }
+
+    pub(super) fn formats_from(cmd: &mut Command) -> Option<Vec<&'static str>> {
+        let out = run(cmd)?;
+        let list = String::from_utf8_lossy(&out);
         let offered: Vec<&str> = list.lines().map(str::trim).collect();
         Some([GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, PNG].into_iter().filter(|f| offered.contains(f)).collect())
     }
@@ -667,6 +740,96 @@ mod tests {
         assert_eq!(pick_files(&[URI_LIST, KDE_CUT], |f| ours.data(f)), Some((files.clone(), Transfer::Move)));
         assert_eq!(pick_files(&[URI_LIST], |f| ours.data(f)), Some((files, Transfer::Copy)));
         assert_eq!(pick_files(&[UTF8], |f| ours.data(f)), None);
+    }
+
+    #[test]
+    fn get_files_retries_once_on_clipboard_change_then_falls_back_to_copy() {
+        let files = odd_paths();
+
+        // Stable snapshot: returns Move in one attempt.
+        let mut state = (0usize, 1u32);
+        let res = read_files_consistent(
+            &mut state,
+            |s| s.1,
+            |s| {
+                s.0 += 1;
+                Some((files.clone(), Transfer::Move))
+            },
+        );
+        assert_eq!(res, Some((files.clone(), Transfer::Move)));
+        assert_eq!(state.0, 1);
+
+        // Changes during first read, stable on retry: retries once and keeps the retry's result.
+        let mut state = (0usize, 1u32);
+        let res = read_files_consistent(
+            &mut state,
+            |s| s.1,
+            |s| {
+                s.0 += 1;
+                if s.0 == 1 {
+                    s.1 += 1;
+                    Some((files[..1].to_vec(), Transfer::Move))
+                } else {
+                    Some((files.clone(), Transfer::Copy))
+                }
+            },
+        );
+        assert_eq!(res, Some((files.clone(), Transfer::Copy)));
+        assert_eq!(state.0, 2);
+
+        // Changes on both attempts: downgrades Move to Copy instead of risking a destructive move.
+        let mut state = (0usize, 1u32);
+        let res = read_files_consistent(
+            &mut state,
+            |s| s.1,
+            |s| {
+                s.0 += 1;
+                s.1 += 1;
+                Some((files.clone(), Transfer::Move))
+            },
+        );
+        assert_eq!(res, Some((files, Transfer::Copy)));
+        assert_eq!(state.0, 2);
+    }
+
+    #[test]
+    fn expired_job_is_dropped_without_running() {
+        let (_tx, rx) = mpsc::channel();
+        let kept = odd_paths();
+        let mut w = Worker { rx, later: Vec::new(), x: None, ours: Some(Ours::Files(kept.clone(), Transfer::Copy)), stale: false };
+
+        let expired = Job::new(Instant::now() - Duration::from_millis(1), |w| {
+            w.ours = None;
+        });
+        expired.run_if_fresh(&mut w);
+        assert_eq!(w.ours_files(), Some((kept, Transfer::Copy)));
+
+        let fresh = Job::new(Instant::now() + Duration::from_secs(5), |w| {
+            w.ours = None;
+        });
+        fresh.run_if_fresh(&mut w);
+        assert_eq!(w.ours_files(), None);
+    }
+
+    #[test]
+    fn failing_wl_paste_falls_back_to_in_memory_files() {
+        let (_tx, rx) = mpsc::channel();
+        let files = odd_paths();
+        let w = Worker { rx, later: Vec::new(), x: None, ours: Some(Ours::Files(files.clone(), Transfer::Move)), stale: false };
+
+        let mut fail = std::process::Command::new("false");
+        assert_eq!(wl::formats_from(&mut fail), None);
+        assert_eq!(w.get_files_no_x(wl::formats_from(&mut fail), |_| None), Some((files.clone(), Transfer::Move)));
+
+        let mut ok = std::process::Command::new("printf");
+        ok.arg("text/uri-list\n");
+        assert_eq!(wl::formats_from(&mut ok), Some(vec![URI_LIST]));
+
+        if crate::on_path("wl-paste") {
+            let mut no_compositor = std::process::Command::new("wl-paste");
+            no_compositor.arg("--list-types").env("WAYLAND_DISPLAY", "rustyfiles-nonexistent-display");
+            assert_eq!(w.get_files_no_x(wl::formats_from(&mut no_compositor), wl::read), Some((files, Transfer::Move)));
+        }
     }
 
     /// The in-process clipboard (Wayland without wl-clipboard). Run alone, as the mode is chosen once per process:
@@ -835,5 +998,70 @@ mod tests {
         assert_eq!(out.stdout, png);
         assert!(!has_files() && can_paste());
         assert!(matches!(get_content(0).unwrap(), Some(Content::Png(p)) if p == png));
+    }
+
+    #[test]
+    #[ignore]
+    fn x11_incr_transfer_stops_at_total_deadline() {
+        if !xvfb() {
+            return;
+        }
+        // A trickling owner sends one small INCR chunk every 40 ms forever: per-chunk timeout (2 s) would never fire,
+        // so the total INCR deadline must cut it off.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_owner = stop.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let owner_thread = std::thread::spawn(move || {
+            let (conn, screen) = x11rb::connect(None).unwrap();
+            let root = conn.setup().roots[screen].root;
+            let atoms = Atoms::new(&conn).unwrap().reply().unwrap();
+            let win = conn.generate_id().unwrap();
+            conn.create_window(0, win, root, -1, -1, 1, 1, 0, WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new()).unwrap();
+            conn.set_selection_owner(win, atoms.CLIPBOARD, CURRENT_TIME).unwrap();
+            conn.flush().unwrap();
+            let _ = ready_tx.send(());
+
+            while !stop_owner.load(Ordering::SeqCst) {
+                match conn.poll_for_event().unwrap() {
+                    Some(Event::SelectionRequest(req)) if req.target == atoms.UTF8_STRING => {
+                        let prop = if req.property == NONE { req.target } else { req.property };
+                        let _ = conn.change_property32(PropMode::REPLACE, req.requestor, prop, atoms.INCR, &[1024]);
+                        let ev = SelectionNotifyEvent {
+                            response_type: SELECTION_NOTIFY_EVENT,
+                            sequence: 0,
+                            time: req.time,
+                            requestor: req.requestor,
+                            selection: req.selection,
+                            target: req.target,
+                            property: prop,
+                        };
+                        let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, ev);
+                        let _ = conn.flush();
+                        while !stop_owner.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(40));
+                            let _ = conn.change_property8(PropMode::REPLACE, req.requestor, prop, atoms.UTF8_STRING, b"chunk");
+                            let _ = conn.flush();
+                        }
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        ready_rx.recv().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let x = X::connect(tx).unwrap();
+        let utf8 = x.atoms.UTF8_STRING;
+        let mut w = Worker { rx, later: Vec::new(), x: Some(x), ours: None, stale: false };
+        let start = Instant::now();
+        let res = w.convert_with_incr_limit(utf8, LIMIT, Duration::from_millis(200));
+        let elapsed = start.elapsed();
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = owner_thread.join();
+
+        assert!(res.is_none(), "trickling INCR transfer should time out");
+        assert!(elapsed < Duration::from_secs(1), "INCR transfer took too long: {elapsed:?}");
     }
 }

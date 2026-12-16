@@ -2,6 +2,7 @@
 
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// One `file://` URI per path, each line ended with CRLF as the format asks.
 pub(crate) fn uri_list(paths: &[PathBuf]) -> String {
@@ -21,15 +22,41 @@ pub(crate) fn uri(path: &Path) -> String {
     out
 }
 
-/// The local paths of a URI list. Comment lines (`#`), empty lines and URIs that are not local files are left out;
-/// `file://host/path` is taken as local, the way file managers write it.
+/// The local paths of a URI list. Comment lines (`#`), empty lines and URIs that are not local files are left out:
+/// only an empty authority, `localhost` or this machine's hostname is accepted so a remote `file://other-host/path`
+/// never matches a local file of the same name.
 pub(crate) fn paths(list: &str) -> Vec<PathBuf> {
     list.lines().filter_map(|line| path(line.trim())).collect()
 }
 
+fn hostname() -> Option<&'static str> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..len]).ok().filter(|s| !s.is_empty()).map(str::to_owned)
+    })
+    .as_deref()
+}
+
+fn is_local_host(host: &str) -> bool {
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || hostname().is_some_and(|local| host.eq_ignore_ascii_case(local))
+}
+
 fn path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = &rest[rest.find('/')?..];
+    let slash = rest.find('/')?;
+    if !is_local_host(&rest[..slash]) {
+        return None;
+    }
+    let rest = &rest[slash..];
     let raw = rest.as_bytes();
     let mut bytes = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -63,6 +90,13 @@ mod tests {
 
     #[test]
     fn what_is_not_a_local_file_is_left_out() {
-        assert_eq!(paths("# a comment\r\nhttp://example.com/x\r\nfile://localhost/etc/hosts\r\n\r\nfile:///a%2\r\n"), vec![PathBuf::from("/etc/hosts"), PathBuf::from("/a%2")]);
+        let local = hostname().expect("local hostname");
+        let list = format!(
+            "# a comment\r\nhttp://example.com/x\r\nfile://localhost/etc/hosts\r\nfile://{local}/tmp/local\r\nfile://other-host.invalid/home/ana/report\r\n\r\nfile:///a%2\r\n"
+        );
+        assert_eq!(
+            paths(&list),
+            vec![PathBuf::from("/etc/hosts"), PathBuf::from("/tmp/local"), PathBuf::from("/a%2")]
+        );
     }
 }

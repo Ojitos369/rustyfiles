@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/rf-core", "crates/rf-win", "crates/rf-glass", "crates/rf-linux", "crates/rf-app", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-elevate", "crates/rf-launcher", "crates/rf-player", "crates/rustdecoder", "crates/rf-jxl", "crates/rf-convert", "tools/gpustress"]
 # The macOS app (Swift in macos/, its Rust bridge in crates/rf-mac) is built on the Mac only, as a workspace of its own.
-exclude = ["crates/rf-mac", "macos", "vendor/velopack"]
+exclude = ["crates/rf-mac", "macos", "vendor/velopack", "vendor/gpui-pre-linux"]
 
 [workspace.package]
 version = "1.3.0-beta.1"
@@ -221,3 +221,5 @@ incremental = true
 velopack = { path = "vendor/velopack" }
 # our fork of GPUI's Windows layer (GPU/CPU hot-swap renderer), see its FORK.md
 gpui-pre-windows = { git = "https://github.com/gelenmedya/gpui-pre-windows", rev = "6b0249034d0258d2485fef610ac188eb83737ffd" }
+# GPUI's Linux layer with one change: a drop of files reads the whole list, see vendor/gpui-pre-linux/VENDORED.md
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
