@@ -334,24 +334,34 @@ enum DragPayload {
 }
 
 impl DragPayload {
+    /// True once `resolve()` can run without blocking the drag polling loop.
+    fn is_ready_to_resolve(&self) -> bool {
+        match self {
+            DragPayload::Ready(_) | DragPayload::Failed(_) | DragPayload::Deferred(None) => true,
+            DragPayload::Deferred(Some(handle)) => handle.is_finished(),
+        }
+    }
+
     /// Resolves deferred paths on demand. Returns `(result, blocked_on_join)` so callers can
     /// extend post-drop timeouts after waiting for slow archive extraction.
     fn resolve(&mut self) -> (Result<&[PathBuf], &str>, bool) {
         let mut waited = false;
         if let DragPayload::Deferred(slot) = self {
-            waited = true;
             let next = match slot.take() {
-                Some(handle) => match handle.join() {
-                    Ok(Ok(paths)) => DragPayload::Ready(paths),
-                    Ok(Err(e)) => {
-                        log::warn!("drag: deferred payload failed: {e:#}");
-                        DragPayload::Failed(format!("{e:#}"))
+                Some(handle) => {
+                    waited = !handle.is_finished();
+                    match handle.join() {
+                        Ok(Ok(paths)) => DragPayload::Ready(paths),
+                        Ok(Err(e)) => {
+                            log::warn!("drag: deferred payload failed: {e:#}");
+                            DragPayload::Failed(format!("{e:#}"))
+                        }
+                        Err(_) => {
+                            log::warn!("drag: deferred payload thread panicked");
+                            DragPayload::Failed("drag extraction thread panicked".to_string())
+                        }
                     }
-                    Err(_) => {
-                        log::warn!("drag: deferred payload thread panicked");
-                        DragPayload::Failed("drag extraction thread panicked".to_string())
-                    }
-                },
+                }
                 None => DragPayload::Failed("drag extraction handle already taken".to_string()),
             };
             *self = next;
@@ -524,6 +534,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
 
     let escape_keycodes = find_escape_keycodes(&conn);
     let mut current: Option<TargetState> = None;
+    let mut deferred_requests: Vec<SelectionRequestEvent> = Vec::new();
     let mut cancelled = false;
     let mut button_released = false;
     let mut last_sample: (i16, i16, Atom) = (initial_ptr.root_x, initial_ptr.root_y, atoms.XdndActionCopy);
@@ -541,8 +552,19 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
             .and_then(|c| c.reply().ok())
             .is_some_and(|km| is_escape_pressed(&km.keys, &escape_keycodes));
 
-        // Drain incoming XdndStatus and SelectionRequest events (GPUI converts XdndSelection on XdndPosition).
-        let _ = drain_events(&conn, source.id, &atoms, selection_time, &mut current, &mut payload, None);
+        // Drain incoming XdndStatus and SelectionRequest events without blocking on unfinished archive
+        // extraction (`allow_block = false`), so pointer tracking and Escape stay responsive.
+        let _ = drain_events(
+            &conn,
+            source.id,
+            &atoms,
+            selection_time,
+            &mut current,
+            &mut payload,
+            &mut deferred_requests,
+            false,
+            None,
+        );
 
         if escape_down {
             cancelled = true;
@@ -589,6 +611,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
     }
 
     if cancelled || !button_released {
+        reject_deferred_requests(&conn, &mut deferred_requests);
         if let Some(st) = current.take() {
             send_leave(&conn, source.id, st.target, &atoms);
         }
@@ -596,6 +619,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
     }
 
     let Some(mut st) = current.take() else {
+        reject_deferred_requests(&conn, &mut deferred_requests);
         return Ok(DropEffect(DROPEFFECT_NONE));
     };
 
@@ -603,9 +627,20 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
     // time, treat the target as not accepting rather than dropping on an earlier stale acceptance.
     let mut status_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
     loop {
+        let block_for_status =
+            st.awaiting_status && deferred_requests.iter().any(|r| st.matches_sender(r.requestor));
         let mut holder = Some(st);
-        let out =
-            drain_events(&conn, source.id, &atoms, selection_time, &mut holder, &mut payload, None);
+        let out = drain_events(
+            &conn,
+            source.id,
+            &atoms,
+            selection_time,
+            &mut holder,
+            &mut payload,
+            &mut deferred_requests,
+            block_for_status,
+            None,
+        );
         st = holder.unwrap();
         if out.waited_on_deferred {
             status_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
@@ -626,6 +661,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
     }
 
     if st.awaiting_status || !st.accepted {
+        reject_deferred_requests(&conn, &mut deferred_requests);
         send_leave(&conn, source.id, st.target, &atoms);
         if let Some(msg) = payload.failed_error() {
             anyhow::bail!("{msg}");
@@ -633,9 +669,20 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
         return Ok(DropEffect(DROPEFFECT_NONE));
     }
 
-    // Drain once more so any SelectionRequest sent before XdndStatus is answered and flushed before XdndDrop.
+    // Drain once more (now allowing deferred extraction to finish) so any SelectionRequest sent
+    // during XdndPosition is answered and flushed before XdndDrop.
     let mut holder = Some(st);
-    let _ = drain_events(&conn, source.id, &atoms, selection_time, &mut holder, &mut payload, None);
+    let _ = drain_events(
+        &conn,
+        source.id,
+        &atoms,
+        selection_time,
+        &mut holder,
+        &mut payload,
+        &mut deferred_requests,
+        true,
+        None,
+    );
     st = holder.unwrap();
 
     // WHY: the GPUI window where the press started holds X11's implicit button grab and receives the
@@ -656,7 +703,17 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
         let mut reenter_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
         loop {
             let mut holder = Some(st);
-            let out = drain_events(&conn, source.id, &atoms, selection_time, &mut holder, &mut payload, None);
+            let out = drain_events(
+                &conn,
+                source.id,
+                &atoms,
+                selection_time,
+                &mut holder,
+                &mut payload,
+                &mut deferred_requests,
+                true,
+                None,
+            );
             st = holder.unwrap();
             if out.waited_on_deferred {
                 reenter_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
@@ -671,6 +728,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
         }
 
         if st.awaiting_status || !st.accepted || !reenter_served_selection {
+            reject_deferred_requests(&conn, &mut deferred_requests);
             send_leave(&conn, source.id, st.target, &atoms);
             if let Some(msg) = payload.failed_error() {
                 anyhow::bail!("{msg}");
@@ -693,6 +751,8 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
             selection_time,
             &mut holder,
             &mut payload,
+            &mut deferred_requests,
+            true,
             Some(&mut finished_effect),
         );
         if out.waited_on_deferred {
@@ -939,7 +999,8 @@ struct SelectionOutcome {
     served_data: bool,
 }
 
-/// Processes all queued X events on our drag connection.
+/// Processes all queued X events on our drag connection and answers any previously queued
+/// deferred `SelectionRequest`s once extraction has finished (or immediately when `allow_block` is true).
 fn drain_events(
     conn: &RustConnection,
     source: Window,
@@ -947,6 +1008,8 @@ fn drain_events(
     selection_time: u32,
     current: &mut Option<TargetState>,
     payload: &mut DragPayload,
+    deferred_requests: &mut Vec<SelectionRequestEvent>,
+    allow_block: bool,
     mut finished_out: Option<&mut Option<DropEffect>>,
 ) -> DrainOutcome {
     let mut outcome = DrainOutcome::default();
@@ -957,7 +1020,15 @@ fn drain_events(
         };
         match ev {
             Event::SelectionRequest(req) => {
-                let sel = handle_selection_request(conn, &req, atoms, selection_time, payload);
+                let sel = handle_selection_request(
+                    conn,
+                    req,
+                    atoms,
+                    selection_time,
+                    payload,
+                    deferred_requests,
+                    allow_block,
+                );
                 outcome.waited_on_deferred |= sel.waited_on_deferred;
                 outcome.served_data_selection |= sel.served_data;
             }
@@ -1005,7 +1076,23 @@ fn drain_events(
             _ => {}
         }
     }
+
+    if !deferred_requests.is_empty() && (allow_block || payload.is_ready_to_resolve()) {
+        for req in std::mem::take(deferred_requests) {
+            let sel = answer_data_selection_request(conn, &req, atoms, payload);
+            outcome.waited_on_deferred |= sel.waited_on_deferred;
+            outcome.served_data_selection |= sel.served_data;
+        }
+    }
+
     outcome
+}
+
+fn reject_deferred_requests(conn: &RustConnection, deferred_requests: &mut Vec<SelectionRequestEvent>) {
+    let none = Atom::from(AtomEnum::NONE);
+    for req in deferred_requests.drain(..) {
+        send_selection_notify(conn, &req, none);
+    }
 }
 
 /// Rejects selection requests stamped before our current drag acquired `XdndSelection` so a late
@@ -1018,14 +1105,16 @@ fn selection_time_accepts(selection_time: u32, req_time: u32) -> bool {
 
 fn handle_selection_request(
     conn: &RustConnection,
-    req: &SelectionRequestEvent,
+    req: SelectionRequestEvent,
     atoms: &XdndAtoms,
     selection_time: u32,
     payload: &mut DragPayload,
+    deferred_requests: &mut Vec<SelectionRequestEvent>,
+    allow_block: bool,
 ) -> SelectionOutcome {
     let none = Atom::from(AtomEnum::NONE);
     if req.selection != atoms.XdndSelection || !selection_time_accepts(selection_time, req.time) {
-        send_selection_notify(conn, req, none);
+        send_selection_notify(conn, &req, none);
         return SelectionOutcome::default();
     }
     let dest_prop = if req.property == none { req.target } else { req.property };
@@ -1038,7 +1127,7 @@ fn handle_selection_request(
             .ok()
             .and_then(|c| c.check().ok())
             .is_some();
-        send_selection_notify(conn, req, if ok { dest_prop } else { none });
+        send_selection_notify(conn, &req, if ok { dest_prop } else { none });
         return SelectionOutcome::default();
     }
     if req.target == atoms.TIMESTAMP {
@@ -1047,7 +1136,7 @@ fn handle_selection_request(
             .ok()
             .and_then(|c| c.check().ok())
             .is_some();
-        send_selection_notify(conn, req, if ok { dest_prop } else { none });
+        send_selection_notify(conn, &req, if ok { dest_prop } else { none });
         return SelectionOutcome::default();
     }
 
@@ -1057,9 +1146,29 @@ fn handle_selection_request(
         || req.target == atoms.TEXT_PLAIN_UTF8
         || req.target == Atom::from(AtomEnum::STRING);
     if !is_uri_list && !is_plain {
-        send_selection_notify(conn, req, none);
+        send_selection_notify(conn, &req, none);
         return SelectionOutcome::default();
     }
+
+    // While the user is still dragging (`!allow_block`), do not block the polling thread on an
+    // unfinished archive extraction: queue the request and answer it once `is_finished()` is true.
+    if !allow_block && !payload.is_ready_to_resolve() {
+        deferred_requests.push(req);
+        return SelectionOutcome::default();
+    }
+
+    answer_data_selection_request(conn, &req, atoms, payload)
+}
+
+fn answer_data_selection_request(
+    conn: &RustConnection,
+    req: &SelectionRequestEvent,
+    atoms: &XdndAtoms,
+    payload: &mut DragPayload,
+) -> SelectionOutcome {
+    let none = Atom::from(AtomEnum::NONE);
+    let dest_prop = if req.property == none { req.target } else { req.property };
+    let is_uri_list = req.target == atoms.TEXT_URI_LIST;
 
     let (resolved, waited) = payload.resolve();
     let Ok(paths) = resolved else {
@@ -2251,6 +2360,154 @@ mod tests {
             ctrl_guard2.release(root);
             assert_eq!(drop_keys(), (true, false, false));
             assert_eq!(crate::dnd_hint::allowed(), DROPEFFECT_COPY_ONLY, "copy-only restriction must reach post-drop handler");
+
+            RECENT_DROP_STATE.store(0, Ordering::SeqCst);
+            let _ = conn.destroy_window(target);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_deferred_drag_queues_mid_drag_selection_without_freezing_and_rejects_on_cancel() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+            let xdnd_data = conn.intern_atom(false, b"XDND_DATA").unwrap().reply().unwrap().atom;
+            let esc = *find_escape_keycodes(&conn).first().expect("Escape in Xvfb keymap");
+
+            let target = create_mapped_window(&conn, root, 200, 200, 200, 200);
+            conn.change_property32(PropMode::REPLACE, target, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            // 1. GPUI-style target converts XdndSelection on XdndPosition while extraction is blocked:
+            //    polling must keep sending subsequent XdndPosition updates and react to Escape at once,
+            //    rejecting the queued SelectionRequest with property = NONE.
+            let (tx1, rx1) = mpsc::channel::<anyhow::Result<Vec<PathBuf>>>();
+            let worker1 = std::thread::spawn(move || rx1.recv().unwrap());
+
+            xtest_move(&conn, root, 30, 30);
+            let mut btn1 = xtest_press(&conn, root);
+            let drag1 = std::thread::spawn(move || drag_out_deferred(0, 0, worker1));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 240, 240);
+
+            let mut source_win: Window = 0;
+            let mut pos_count = 0usize;
+            let mut esc_guard: Option<KeyGuard<'_>> = None;
+            let mut got_leave = false;
+            let mut got_rejected_notify = false;
+            let mut got_drop = false;
+
+            let deadline1 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline1 && !(got_leave && got_rejected_notify) {
+                if let Some(ev) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    match ev {
+                        Event::ClientMessage(cm) if cm.window == target => {
+                            let d = cm.data.as_data32();
+                            if cm.type_ == atoms.XdndEnter {
+                                source_win = d[0];
+                            } else if cm.type_ == atoms.XdndPosition {
+                                pos_count += 1;
+                                if pos_count == 1 {
+                                    conn.convert_selection(target, atoms.XdndSelection, atoms.TEXT_URI_LIST, xdnd_data, d[3])
+                                        .unwrap()
+                                        .check()
+                                        .unwrap();
+                                    // flags = 3: accepted + want continuous XdndPosition updates.
+                                    send_client_message(&conn, source_win, source_win, atoms.XdndStatus, [target, 3, 0, 0, atoms.XdndActionCopy]);
+                                    // Move inside the target while extraction is still blocked: a frozen
+                                    // polling loop would never deliver `pos_count == 2`.
+                                    xtest_move(&conn, root, 320, 320);
+                                } else if pos_count == 2 {
+                                    send_client_message(&conn, source_win, source_win, atoms.XdndStatus, [target, 3, 0, 0, atoms.XdndActionCopy]);
+                                    esc_guard = Some(KeyGuard::press(&conn, root, esc));
+                                }
+                            } else if cm.type_ == atoms.XdndLeave {
+                                got_leave = true;
+                            } else if cm.type_ == atoms.XdndDrop {
+                                got_drop = true;
+                            }
+                        }
+                        Event::SelectionNotify(sn) if sn.requestor == target => {
+                            assert_eq!(sn.property, Atom::from(AtomEnum::NONE), "cancelled drag must reject queued request");
+                            got_rejected_notify = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(mut g) = esc_guard {
+                g.release(root);
+            }
+            xtest_release(&mut btn1, root);
+
+            assert!(pos_count >= 2, "polling must stay responsive while deferred extraction is pending");
+            assert!(got_leave, "Escape must cancel immediately without waiting for extraction");
+            assert!(got_rejected_notify, "queued SelectionRequest must be rejected on cancel");
+            assert!(!got_drop);
+            assert_eq!(drag1.join().unwrap().unwrap(), DropEffect(DROPEFFECT_NONE));
+            let _ = tx1.send(Ok(vec![PathBuf::from("/tmp/unused.txt")]));
+
+            // 2. When deferred extraction finishes while button 1 is still held, the queued request is
+            //    answered mid-drag before button release.
+            let (tx2, rx2) = mpsc::channel::<anyhow::Result<Vec<PathBuf>>>();
+            let worker2 = std::thread::spawn(move || rx2.recv().unwrap());
+
+            xtest_move(&conn, root, 30, 30);
+            let mut btn2 = xtest_press(&conn, root);
+            let drag2 = std::thread::spawn(move || drag_out_deferred(0, 0, worker2));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 260, 260);
+            let extracted = vec![PathBuf::from("/tmp/mid-drag/ready.txt")];
+            let expected = crate::uris::uri_list(&extracted);
+
+            let mut source_win2: Window = 0;
+            let mut requested = false;
+            let mut got_mid_drag_data = false;
+            let mut got_drop2 = false;
+
+            let deadline2 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline2 && !got_drop2 {
+                if let Some(ev) = poll_event_timeout(&conn, Duration::from_millis(40)) {
+                    match ev {
+                        Event::ClientMessage(cm) if cm.window == target => {
+                            let d = cm.data.as_data32();
+                            if cm.type_ == atoms.XdndEnter {
+                                source_win2 = d[0];
+                            } else if cm.type_ == atoms.XdndPosition && !requested {
+                                requested = true;
+                                conn.convert_selection(target, atoms.XdndSelection, atoms.TEXT_URI_LIST, xdnd_data, d[3])
+                                    .unwrap()
+                                    .check()
+                                    .unwrap();
+                                send_status(&conn, target, source_win2, true, atoms.XdndActionCopy, &atoms);
+                                // Let one poll tick queue the request while worker2 is still blocked, then finish extraction.
+                                std::thread::sleep(Duration::from_millis(25));
+                                tx2.send(Ok(extracted.clone())).unwrap();
+                            } else if cm.type_ == atoms.XdndDrop {
+                                assert!(got_mid_drag_data, "queued request must be answered before button release/drop");
+                                got_drop2 = true;
+                                send_finished(&conn, target, source_win2, true, atoms.XdndActionCopy, &atoms);
+                            }
+                        }
+                        Event::SelectionNotify(sn) if sn.requestor == target => {
+                            assert_eq!(sn.property, xdnd_data);
+                            let reply = conn.get_property(true, target, xdnd_data, AtomEnum::ANY, 0, 65536).unwrap().reply().unwrap();
+                            assert_eq!(String::from_utf8(reply.value).unwrap(), expected);
+                            assert!(btn2.held, "SelectionNotify must arrive while button 1 is still held");
+                            got_mid_drag_data = true;
+                            xtest_release(&mut btn2, root);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(got_mid_drag_data);
+            assert!(got_drop2);
+            assert_eq!(drag2.join().unwrap().unwrap(), DropEffect(DROPEFFECT_COPY));
 
             RECENT_DROP_STATE.store(0, Ordering::SeqCst);
             let _ = conn.destroy_window(target);
