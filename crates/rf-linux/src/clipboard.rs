@@ -169,6 +169,27 @@ fn pick_files(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) 
     Some((paths, if cut { Transfer::Move } else { Transfer::Copy }))
 }
 
+/// Reads files together with a clipboard generation snapshot `(seq, owner)`. If the clipboard changes mid-read
+/// (e.g. between `text/uri-list` and `application/x-kde-cutselection`), retries once so a newer cut marker is never
+/// paired with older copied paths; if it still changes on the retry, falls back to Copy instead of risking a Move.
+fn read_files_consistent<S, T: PartialEq>(
+    state: &mut S,
+    mut snapshot: impl FnMut(&S) -> T,
+    mut read_once: impl FnMut(&mut S) -> Option<(Vec<PathBuf>, Transfer)>,
+) -> Option<(Vec<PathBuf>, Transfer)> {
+    for attempt in 0..2 {
+        let before = snapshot(state);
+        let result = read_once(state);
+        if snapshot(state) == before {
+            return result;
+        }
+        if attempt == 1 {
+            return result.map(|(paths, _)| (paths, Transfer::Copy));
+        }
+    }
+    None
+}
+
 fn pick_content(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Content> {
     for f in [UTF8, TEXT_PLAIN] {
         if formats.contains(&f)
@@ -393,6 +414,15 @@ impl Worker {
         publish(&formats);
     }
 
+    fn clipboard_snapshot(&self) -> (u32, Option<Window>) {
+        let owner = self
+            .x
+            .as_ref()
+            .and_then(|x| x.conn.get_selection_owner(x.atoms.CLIPBOARD).ok()?.reply().ok())
+            .map(|r| r.owner);
+        (SEQ.load(Ordering::SeqCst), owner)
+    }
+
     fn get_files(&mut self) -> Option<(Vec<PathBuf>, Transfer)> {
         if self.x.is_none() {
             return wl::formats().map_or_else(|| self.ours_files(), |f| pick_files(&f, wl::read));
@@ -400,8 +430,13 @@ impl Worker {
         if self.ours.is_some() {
             return self.ours_files();
         }
-        let formats = self.formats(LIMIT);
-        pick_files(&formats, |f| self.read(f))
+        read_files_consistent(self, Worker::clipboard_snapshot, |w| {
+            if w.ours.is_some() {
+                return w.ours_files();
+            }
+            let formats = w.formats(LIMIT);
+            pick_files(&formats, |f| w.read(f))
+        })
     }
 
     fn ours_files(&self) -> Option<(Vec<PathBuf>, Transfer)> {
@@ -667,6 +702,56 @@ mod tests {
         assert_eq!(pick_files(&[URI_LIST, KDE_CUT], |f| ours.data(f)), Some((files.clone(), Transfer::Move)));
         assert_eq!(pick_files(&[URI_LIST], |f| ours.data(f)), Some((files, Transfer::Copy)));
         assert_eq!(pick_files(&[UTF8], |f| ours.data(f)), None);
+    }
+
+    #[test]
+    fn get_files_retries_once_on_clipboard_change_then_falls_back_to_copy() {
+        let files = odd_paths();
+
+        // Stable snapshot: returns Move in one attempt.
+        let mut state = (0usize, 1u32);
+        let res = read_files_consistent(
+            &mut state,
+            |s| s.1,
+            |s| {
+                s.0 += 1;
+                Some((files.clone(), Transfer::Move))
+            },
+        );
+        assert_eq!(res, Some((files.clone(), Transfer::Move)));
+        assert_eq!(state.0, 1);
+
+        // Changes during first read, stable on retry: retries once and keeps the retry's result.
+        let mut state = (0usize, 1u32);
+        let res = read_files_consistent(
+            &mut state,
+            |s| s.1,
+            |s| {
+                s.0 += 1;
+                if s.0 == 1 {
+                    s.1 += 1;
+                    Some((files[..1].to_vec(), Transfer::Move))
+                } else {
+                    Some((files.clone(), Transfer::Copy))
+                }
+            },
+        );
+        assert_eq!(res, Some((files.clone(), Transfer::Copy)));
+        assert_eq!(state.0, 2);
+
+        // Changes on both attempts: downgrades Move to Copy instead of risking a destructive move.
+        let mut state = (0usize, 1u32);
+        let res = read_files_consistent(
+            &mut state,
+            |s| s.1,
+            |s| {
+                s.0 += 1;
+                s.1 += 1;
+                Some((files.clone(), Transfer::Move))
+            },
+        );
+        assert_eq!(res, Some((files, Transfer::Copy)));
+        assert_eq!(state.0, 2);
     }
 
     /// The in-process clipboard (Wayland without wl-clipboard). Run alone, as the mode is chosen once per process:
