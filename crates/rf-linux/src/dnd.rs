@@ -804,6 +804,14 @@ fn drain_events(
     waited_on_deferred
 }
 
+/// Rejects selection requests stamped before our current drag acquired `XdndSelection` so a late
+/// request from an earlier drag never reads the next drag's files. `CurrentTime` (0) is always accepted.
+fn selection_time_accepts(selection_time: u32, req_time: u32) -> bool {
+    req_time == x11rb::CURRENT_TIME
+        || selection_time == x11rb::CURRENT_TIME
+        || (req_time.wrapping_sub(selection_time) as i32) >= 0
+}
+
 fn handle_selection_request(
     conn: &RustConnection,
     req: &SelectionRequestEvent,
@@ -812,7 +820,7 @@ fn handle_selection_request(
     payload: &mut DragPayload,
 ) -> bool {
     let none = Atom::from(AtomEnum::NONE);
-    if req.selection != atoms.XdndSelection {
+    if req.selection != atoms.XdndSelection || !selection_time_accepts(selection_time, req.time) {
         send_selection_notify(conn, req, none);
         return false;
     }
@@ -955,6 +963,18 @@ mod tests {
         assert_eq!(drag_out(0, 0, &[]).unwrap(), DropEffect(0));
         assert_eq!(drag_out_copy_only(0, 0, &[]).unwrap(), DropEffect(0));
         assert!(!our_drag_running());
+    }
+
+    #[test]
+    fn selection_time_rejects_older_timestamps_and_accepts_current_time() {
+        assert!(selection_time_accepts(1000, x11rb::CURRENT_TIME));
+        assert!(selection_time_accepts(x11rb::CURRENT_TIME, 500));
+        assert!(selection_time_accepts(1000, 1000));
+        assert!(selection_time_accepts(1000, 1001));
+        assert!(!selection_time_accepts(1000, 999));
+        // 32-bit server millisecond wraparound (~49.7 days).
+        assert!(!selection_time_accepts(10, u32::MAX - 5));
+        assert!(selection_time_accepts(u32::MAX - 5, 10));
     }
 
     // X11 integration tests below drive a headless Xvfb server using XTEST and must never run against
@@ -1447,6 +1467,96 @@ mod tests {
             send_finished(&conn, target, source_win2, false, 0, &atoms);
             let err = drag2.join().unwrap().unwrap_err();
             assert!(err.to_string().contains("archive read failed"), "unexpected error: {err:#}");
+            let _ = conn.destroy_window(target);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_rejects_selection_requests_older_than_acquisition_and_accepts_current_time() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+            let xdnd_data = conn.intern_atom(false, b"XDND_DATA").unwrap().reply().unwrap().atom;
+
+            let target = create_mapped_window(&conn, root, 200, 200, 200, 200);
+            conn.change_property32(PropMode::REPLACE, target, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            xtest_move(&conn, root, 30, 30);
+            let mut btn = xtest_press(&conn, root);
+
+            let files = vec![PathBuf::from("/tmp/time-check.txt")];
+            let expected = crate::uris::uri_list(&files);
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 250, 250);
+
+            let mut source_win: Window = 0;
+            let mut pos_ts: u32 = 0;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && pos_ts == 0 {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        source_win = d[0];
+                    } else if cm.type_ == atoms.XdndPosition {
+                        pos_ts = d[3];
+                        send_status(&conn, target, source_win, true, atoms.XdndActionCopy, &atoms);
+                    }
+                }
+            }
+            assert_ne!(pos_ts, 0, "XdndPosition must carry non-zero server timestamp");
+
+            // 1. Stale timestamp from an earlier drag (pos_ts - 1) must be refused with property = NONE.
+            let mut stale_ts = pos_ts.wrapping_sub(1);
+            if stale_ts == x11rb::CURRENT_TIME {
+                stale_ts = u32::MAX;
+            }
+            conn.convert_selection(target, atoms.XdndSelection, atoms.TEXT_URI_LIST, xdnd_data, stale_ts)
+                .unwrap()
+                .check()
+                .unwrap();
+            let stale_notify = loop {
+                match poll_event_timeout(&conn, Duration::from_secs(2)) {
+                    Some(Event::SelectionNotify(sn)) => break sn,
+                    Some(_) => {}
+                    None => panic!("timed out waiting for stale SelectionNotify"),
+                }
+            };
+            assert_eq!(stale_notify.property, Atom::from(AtomEnum::NONE), "older timestamp must be rejected");
+
+            // 2. CurrentTime (0) must be accepted.
+            conn.convert_selection(target, atoms.XdndSelection, atoms.TEXT_URI_LIST, xdnd_data, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            let cur_notify = loop {
+                match poll_event_timeout(&conn, Duration::from_secs(2)) {
+                    Some(Event::SelectionNotify(sn)) => break sn,
+                    Some(_) => {}
+                    None => panic!("timed out waiting for CurrentTime SelectionNotify"),
+                }
+            };
+            assert_eq!(cur_notify.property, xdnd_data, "CurrentTime must be accepted");
+            let reply = conn.get_property(true, target, xdnd_data, AtomEnum::ANY, 0, 65536).unwrap().reply().unwrap();
+            assert_eq!(String::from_utf8(reply.value).unwrap(), expected);
+
+            xtest_release(&mut btn, root);
+            let drop_deadline = Instant::now() + Duration::from_secs(2);
+            let mut got_drop = false;
+            while Instant::now() < drop_deadline && !got_drop {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    if cm.type_ == atoms.XdndDrop {
+                        got_drop = true;
+                        send_finished(&conn, target, source_win, true, atoms.XdndActionCopy, &atoms);
+                    }
+                }
+            }
+            assert!(got_drop);
+            assert_eq!(handle.join().unwrap().unwrap(), DropEffect(DROPEFFECT_COPY));
             let _ = conn.destroy_window(target);
         }
     }
