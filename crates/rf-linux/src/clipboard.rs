@@ -445,7 +445,7 @@ impl Worker {
 
     fn get_files(&mut self) -> Option<(Vec<PathBuf>, Transfer)> {
         if self.x.is_none() {
-            return wl::formats().map_or_else(|| self.ours_files(), |f| pick_files(&f, wl::read));
+            return self.get_files_no_x(wl::formats(), wl::read);
         }
         if self.ours.is_some() {
             return self.ours_files();
@@ -457,6 +457,10 @@ impl Worker {
             let formats = w.formats(LIMIT);
             pick_files(&formats, |f| w.read(f))
         })
+    }
+
+    fn get_files_no_x(&self, formats: Option<Vec<&'static str>>, read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<(Vec<PathBuf>, Transfer)> {
+        formats.map_or_else(|| self.ours_files(), |f| pick_files(&f, read))
     }
 
     fn ours_files(&self) -> Option<(Vec<PathBuf>, Transfer)> {
@@ -681,12 +685,19 @@ mod wl {
         }
     }
 
-    /// The formats we know among what the clipboard offers; `None` without wl-paste.
+    /// The formats we know among what the clipboard offers; `None` when wl-paste is missing or fails (e.g. no compositor).
     pub(super) fn formats() -> Option<Vec<&'static str>> {
         if !crate::on_path("wl-paste") {
             return None;
         }
-        let list = String::from_utf8_lossy(&run(Command::new("wl-paste").arg("--list-types")).unwrap_or_default()).into_owned();
+        let mut cmd = Command::new("wl-paste");
+        cmd.arg("--list-types");
+        formats_from(&mut cmd)
+    }
+
+    pub(super) fn formats_from(cmd: &mut Command) -> Option<Vec<&'static str>> {
+        let out = run(cmd)?;
+        let list = String::from_utf8_lossy(&out);
         let offered: Vec<&str> = list.lines().map(str::trim).collect();
         Some([GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, PNG].into_iter().filter(|f| offered.contains(f)).collect())
     }
@@ -798,6 +809,27 @@ mod tests {
         });
         fresh.run_if_fresh(&mut w);
         assert_eq!(w.ours_files(), None);
+    }
+
+    #[test]
+    fn failing_wl_paste_falls_back_to_in_memory_files() {
+        let (_tx, rx) = mpsc::channel();
+        let files = odd_paths();
+        let w = Worker { rx, later: Vec::new(), x: None, ours: Some(Ours::Files(files.clone(), Transfer::Move)), stale: false };
+
+        let mut fail = std::process::Command::new("false");
+        assert_eq!(wl::formats_from(&mut fail), None);
+        assert_eq!(w.get_files_no_x(wl::formats_from(&mut fail), |_| None), Some((files.clone(), Transfer::Move)));
+
+        let mut ok = std::process::Command::new("printf");
+        ok.arg("text/uri-list\n");
+        assert_eq!(wl::formats_from(&mut ok), Some(vec![URI_LIST]));
+
+        if crate::on_path("wl-paste") {
+            let mut no_compositor = std::process::Command::new("wl-paste");
+            no_compositor.arg("--list-types").env("WAYLAND_DISPLAY", "rustyfiles-nonexistent-display");
+            assert_eq!(w.get_files_no_x(wl::formats_from(&mut no_compositor), wl::read), Some((files, Transfer::Move)));
+        }
     }
 
     /// The in-process clipboard (Wayland without wl-clipboard). Run alone, as the mode is chosen once per process:
