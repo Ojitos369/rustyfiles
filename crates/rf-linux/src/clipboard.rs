@@ -786,6 +786,19 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn x11_a_large_answer_is_read_in_pieces() {
+        if !xvfb() {
+            return;
+        }
+        // 3 MB is more than xclip sends in one property, so it answers with INCR
+        let text: String = "0123456789abcdef".repeat(3 << 16);
+        let _xclip = xclip_in(UTF8, &text);
+        assert!(until(|| can_paste() && !has_files()));
+        assert!(matches!(get_content(0).unwrap(), Some(Content::Text(t)) if t == text));
+    }
+
+    #[test]
+    #[ignore]
     fn x11_a_picture_is_served_as_png() {
         if !xvfb() {
             return;
