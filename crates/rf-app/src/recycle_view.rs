@@ -533,10 +533,8 @@ impl RecycleView {
         if keys.is_empty() {
             return;
         }
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
+        let ui_thread = crate::win_ext::ui_thread_id();
+        crate::win_ext::release_mouse_capture();
         self.activity.busy = true;
         cx.notify();
         rf_win::dnd::drag_asked();

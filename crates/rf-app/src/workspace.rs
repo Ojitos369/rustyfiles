@@ -9255,7 +9255,7 @@ fn code_on_path() -> Option<PathBuf> {
 pub fn open_in_ide(dir: PathBuf, ide: String) {
     std::thread::spawn(move || {
         #[cfg(windows)]
-        use std::os::windows::process::CommandExt;
+        use crate::win_ext::CommandExt;
         #[cfg(windows)]
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let r = if ide.is_empty() {
@@ -9673,7 +9673,7 @@ mod archiver_drop_tests {
         let two_days = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
         #[cfg(windows)]
         {
-            use std::os::windows::fs::OpenOptionsExt;
+            use crate::win_ext::OpenOptionsExt;
             // (a folder opens only with FILE_FLAG_BACKUP_SEMANTICS; FILE_WRITE_ATTRIBUTES is what setting its time needs)
             std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(&old).unwrap().set_modified(two_days).unwrap();
         }

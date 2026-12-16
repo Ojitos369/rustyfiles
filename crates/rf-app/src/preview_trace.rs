@@ -39,6 +39,12 @@ pub fn mark(text: &str) {
 }
 
 /// (idle, kernel + user) CPU time of the whole machine, in 100 ns units.
+#[cfg(not(windows))]
+fn cpu_times() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(windows)]
 fn cpu_times() -> Option<(u64, u64)> {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::GetSystemTimes;
@@ -62,6 +68,15 @@ pub fn process_facts(what: &str) {
     if !on() {
         return;
     }
+    // (Windows only: the priority class and the power throttling are Windows' own)
+    #[cfg(not(windows))]
+    let _ = what;
+    #[cfg(windows)]
+    process_facts_windows(what);
+}
+
+#[cfg(windows)]
+fn process_facts_windows(what: &str) {
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetPriorityClass, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
     };

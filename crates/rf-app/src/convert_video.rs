@@ -75,7 +75,7 @@ pub fn convert_one(source: &Path, target: VideoTarget, options: &VideoOptions, c
 }
 
 fn run_helper(job: &VideoJob, cancel: &AtomicBool, progress: &dyn Fn(u32)) -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt;
+    use crate::win_ext::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe()?;
     let mut child = Command::new(exe)

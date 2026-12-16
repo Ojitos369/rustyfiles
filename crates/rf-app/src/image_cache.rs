@@ -1111,7 +1111,7 @@ fn folder_icon_shows_on_pin(info: &rf_win::folder_custom::FolderIcon, folder: &P
 fn folder_has_custom_icon_on_disk(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     let marked = std::fs::metadata(path).is_ok_and(|m| {
-        use std::os::windows::fs::MetadataExt;
+        use crate::win_ext::MetadataExt;
         folder_has_own_icon(m.file_attributes())
     });
     #[cfg(not(target_os = "windows"))]

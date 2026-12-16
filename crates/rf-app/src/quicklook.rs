@@ -84,6 +84,12 @@ fn start(exe: &Path) -> bool {
 
 /// The Store package is installed for this user (its key in the package repository). Asking Explorer for a package that is not
 /// there would show the user an error window.
+#[cfg(not(windows))]
+fn store_installed() -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn store_installed() -> bool {
     let family = STORE_AUMID.split('!').next().unwrap_or_default();
     let (name, publisher) = family.split_once('_').unwrap_or((family, ""));

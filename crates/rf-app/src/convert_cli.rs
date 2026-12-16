@@ -182,9 +182,9 @@ pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptio
         return rf_win::convert::picture(source, format, options);
     }
 
-    use std::os::windows::process::CommandExt;
+    use crate::win_ext::CommandExt;
     use std::process::{Command, Stdio};
-    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let output = Command::new(std::env::current_exe()?)
         .arg(HEIF_WORKER_ARG)
@@ -192,7 +192,7 @@ pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptio
         .arg(format.ext())
         .arg(serde_json::to_string(options)?)
         .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .context("starting the HEIF converter")?;
     let reply = String::from_utf8_lossy(&output.stdout);

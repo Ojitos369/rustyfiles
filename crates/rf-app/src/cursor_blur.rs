@@ -189,7 +189,7 @@ fn supervise(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
 
 /// Starts the helper with the settings as its first line; a thread of its own waits for its end.
 fn start(id: u64, p: Params, tx: Sender<Cmd>) -> std::io::Result<Running> {
-    use std::os::windows::process::CommandExt;
+    use crate::win_ext::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(std::env::current_exe()?)

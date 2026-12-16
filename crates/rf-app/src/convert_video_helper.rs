@@ -84,9 +84,13 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 fn lower_priority() {
-    use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
-    unsafe {
-        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    // (Windows only: the Linux build keeps the default priority)
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+        unsafe {
+            let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        }
     }
 }
 

@@ -7,6 +7,14 @@ use gpui_kit::{App, Window};
 
 use crate::i18n::tx;
 
+/// Linux: the arguments split at spaces (no quoting rules are applied; Windows' CommandLineToArgvW does the Windows ones).
+#[cfg(not(windows))]
+pub(crate) fn split_arguments(text: &str) -> anyhow::Result<Vec<OsString>> {
+    anyhow::ensure!(!text.contains('\0'), "Invalid command arguments");
+    Ok(text.split_whitespace().map(OsString::from).collect())
+}
+
+#[cfg(windows)]
 pub(crate) fn split_arguments(text: &str) -> anyhow::Result<Vec<OsString>> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -78,7 +86,7 @@ pub(crate) fn takes_drops(path: &Path) -> bool {
 /// Starts an executable or a batch script, or returns the directory a shortcut points to.
 /// Run off the UI thread. Paths are passed as individual arguments.
 pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
-    use std::os::windows::process::CommandExt as _;
+    use crate::win_ext::CommandExt as _;
     let uses_paths = arguments.iter().any(|a| matches!(a, Arg::Path(_)));
     let (exe, existing, working_dir) = if program.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
         let shortcut = rf_win::shortcut::resolve(&program)?;
@@ -117,7 +125,10 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
     for a in arguments {
         match a {
             Arg::Path(p) if to_cmd => {
+                #[cfg(windows)]
                 command.raw_arg(quoted_for_cmd(&p));
+                #[cfg(not(windows))]
+                command.arg(quoted_for_cmd(&p));
             }
             Arg::Text(t) | Arg::Path(t) => {
                 command.arg(t);

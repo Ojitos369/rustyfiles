@@ -69,7 +69,7 @@ fn read_reply(text: &str) -> anyhow::Result<Vec<PathBuf>> {
 
 /// `source` converted to `format` by a helper process. `Ok(None)` when `cancel` was raised (the helper is ended).
 pub fn convert_file(source: &Path, format: TableFormat, options: &TableOptions, cancel: &AtomicBool) -> anyhow::Result<Option<Vec<PathBuf>>> {
-    use std::os::windows::process::CommandExt;
+    use crate::win_ext::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new(std::env::current_exe()?);

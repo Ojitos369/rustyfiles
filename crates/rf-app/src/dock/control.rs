@@ -95,7 +95,7 @@ pub fn is_running() -> bool {
 
 /// Starts the process. It outlives this one (its own process group, no console).
 fn start_process() -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
+    use crate::win_ext::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let exe = std::env::current_exe()?;

@@ -237,7 +237,7 @@ mod tests {
     /// opens a `.001` file to see what it is. Reading the file on a WSL path is the first touch of it.
     #[test]
     fn a_split_volume_name_is_never_opened_by_the_name_checks() {
-        use std::os::windows::fs::OpenOptionsExt;
+        use crate::win_ext::OpenOptionsExt;
         let d = std::env::temp_dir().join(format!("rf-nav-vol-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

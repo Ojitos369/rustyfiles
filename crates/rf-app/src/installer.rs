@@ -7,8 +7,15 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+#[cfg(windows)]
 use velopack::sources::GithubSource;
+#[cfg(windows)]
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
+// Linux: the same names from velopack_shim (no Velopack there; see that file)
+#[cfg(not(windows))]
+use crate::velopack_shim::sources::GithubSource;
+#[cfg(not(windows))]
+use crate::velopack_shim::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").

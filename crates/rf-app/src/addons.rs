@@ -772,7 +772,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn an_add_on_in_use_stays_whole_where_it_is() {
-        use std::os::windows::fs::OpenOptionsExt;
+        use crate::win_ext::OpenOptionsExt;
         let t = std::env::temp_dir().join(format!("rf-addons-busy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&t);
         let (old, new) = (t.join("rustyfiles").join("addons"), t.join("rustyfiles-addons"));

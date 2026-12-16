@@ -9,6 +9,11 @@ use std::path::Path;
 use rustdecoder::mp4::Codec;
 use rustdecoder::window::{Placement, VideoWindow, WindowOptions, WindowState};
 
+/// The popup's state and events, as video.rs names them (same names on Linux in rd_video_linux.rs).
+pub mod window {
+    pub use rustdecoder::window::{WindowEvent, WindowState};
+}
+
 /// The route is on only when `RUSTYFILES_RUSTDECODER=1`.
 pub fn enabled() -> bool {
     std::env::var("RUSTYFILES_RUSTDECODER").is_ok_and(|v| v == "1")

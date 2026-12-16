@@ -191,6 +191,19 @@ fn match_tag(tag: &str) -> Lang {
 
 /// The Windows UI language's best translation (English when there is none).
 fn system_lang() -> Lang {
+    // Linux: the language of the environment ("tr_TR.UTF-8" -> "tr-TR"), English when it is unset or "C"
+    #[cfg(not(windows))]
+    {
+        let tag = std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default();
+        let tag = tag.split('.').next().unwrap_or_default().replace('_', "-");
+        return if tag.is_empty() || tag == "C" { Lang::En } else { match_tag(&tag) };
+    }
+    #[cfg(windows)]
+    system_lang_windows()
+}
+
+#[cfg(windows)]
+fn system_lang_windows() -> Lang {
     use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
     let mut buf = [0u16; 85];
     let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, Some(&mut buf), 0) };

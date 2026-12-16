@@ -2,9 +2,16 @@
 
 #[cfg(target_os = "linux")]
 extern crate rf_linux as rf_win;
+// the Windows renderer crate; on Linux its names (dnd_hint, hybrid, ...) are stand-ins in rf-linux
+#[cfg(target_os = "linux")]
+extern crate rf_linux as gpui_windows;
 
 mod actions;
 #[cfg(windows)]
+mod admin_helper;
+// Linux: the Windows administrator helper does not exist; its stand-in answers "no helper" (see admin_helper_linux.rs)
+#[cfg(not(windows))]
+#[path = "admin_helper_linux.rs"]
 mod admin_helper;
 mod torrent_choice;
 mod state_api;
@@ -16,6 +23,9 @@ mod convert_table;
 mod convert_video;
 mod convert_video_helper;
 #[cfg(windows)]
+mod cursor_blur;
+#[cfg(not(windows))]
+#[path = "cursor_blur_linux.rs"]
 mod cursor_blur;
 mod convert_documents;
 mod aliases;
@@ -47,15 +57,15 @@ mod disk_dupes;
 mod disk_usage;
 #[cfg(windows)]
 pub mod dock;
+// Linux: the taskbar replacement is Windows only; its stand-in keeps the parts and the settings' size value (dock_linux.rs)
 #[cfg(not(windows))]
-pub mod dock {}
+#[path = "dock_linux.rs"]
+pub mod dock;
 mod desktop_page;
 mod dock_page;
 mod fluent_menu;
 mod flyout;
-#[cfg(windows)]
 mod glass;
-#[cfg(windows)]
 mod glass_watch;
 mod liquid;
 mod layout_panel;
@@ -81,6 +91,9 @@ mod image_cache;
 pub mod video_thumb;
 #[cfg(windows)]
 mod video_thumb_helper;
+#[cfg(not(windows))]
+#[path = "video_thumb_helper_linux.rs"]
+mod video_thumb_helper;
 mod installer;
 mod open_rules_page;
 mod ops;
@@ -97,8 +110,12 @@ mod shellless;
 #[cfg(windows)]
 pub mod shell;
 #[cfg(not(windows))]
-pub mod shell {}
+#[path = "shell_linux.rs"]
+pub mod shell;
 #[cfg(windows)]
+mod snip;
+#[cfg(not(windows))]
+#[path = "snip_linux.rs"]
 mod snip;
 mod sftp_ask;
 mod shell_view;
@@ -113,6 +130,9 @@ mod notices;
 mod settings_view;
 mod share;
 #[cfg(windows)]
+mod taskbar_preview;
+#[cfg(not(windows))]
+#[path = "taskbar_preview_linux.rs"]
 mod taskbar_preview;
 mod update_splash;
 mod shelf_view;
@@ -131,7 +151,17 @@ mod quick_jump;
 mod quick_search;
 mod quicklook;
 mod run_mode;
+#[cfg(windows)]
 mod seer;
+// Seer (Windows only): on Linux Space keeps to DirectLook, so the two entry points do nothing.
+#[cfg(not(windows))]
+mod seer {
+    use std::path::{Path, PathBuf};
+
+    pub fn space(_path: PathBuf) {}
+
+    pub fn selection_is(_path: &Path) {}
+}
 mod run_names;
 mod settings_rows;
 mod search_kinds;
@@ -146,6 +176,9 @@ mod theme;
 mod themes;
 mod themes_market;
 mod thumb_cache;
+#[cfg(not(windows))]
+mod velopack_shim;
+mod win_ext;
 mod workspace;
 
 use std::path::PathBuf;
@@ -357,7 +390,7 @@ fn delete_old_copies(root: &std::path::Path, keep: &[PathBuf]) {
 
 #[cfg(test)]
 mod dialog_copy_tests {
-    use std::os::windows::fs::OpenOptionsExt as _;
+    use crate::win_ext::OpenOptionsExt as _;
 
     #[test]
     fn the_registered_copy_and_loaded_copies_survive_the_clean_up() {
@@ -409,7 +442,7 @@ struct FileLock(#[allow(dead_code)] Option<std::fs::File>);
 
 impl FileLock {
     fn take(path: &std::path::Path) -> FileLock {
-        use std::os::windows::fs::OpenOptionsExt as _;
+        use crate::win_ext::OpenOptionsExt as _;
         for _ in 0..60 {
             if let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path) {
                 return FileLock(Some(f));
@@ -425,7 +458,7 @@ impl FileLock {
 /// picker fail (Snipping Tool crashed on Save as). Read and execute for ALL APPLICATION PACKAGES
 /// and ALL RESTRICTED APPLICATION PACKAGES, inherited by the files copied in after.
 fn grant_app_packages(dir: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
+    use crate::win_ext::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("icacls")
         .arg(dir)
@@ -694,8 +727,18 @@ fn wait_for_the_old_one() {
     let Some(pid) = std::env::var(AFTER_EXIT_ENV).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { return };
     // (not inherited by what this process starts)
     unsafe { std::env::remove_var(AFTER_EXIT_ENV) };
+    // Linux: the old process is gone when its /proc entry is (ten seconds at most, as on Windows)
+    #[cfg(not(windows))]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    #[cfg(windows)]
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
     // SAFETY: a handle to wait on, closed right after
+    #[cfg(windows)]
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
             let _ = WaitForSingleObject(h, 10_000);

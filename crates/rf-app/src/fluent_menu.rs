@@ -528,7 +528,7 @@ pub fn current(window: &Window, cx: &App) -> Option<Entity<MenuView>> {
 #[cfg(windows)]
 fn screen_rect(w: AnyWindowHandle, cx: &mut App) -> Option<rf_win::dock::layout::Rect> {
     let hwnd = w.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok()?;
-    let mut r = windows::Win32::Foundation::RECT::default();
+    let mut r = crate::win_ext::RECT::default();
     // SAFETY: a plain read of a window's rectangle.
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(windows::Win32::Foundation::HWND(hwnd as *mut _), &mut r).ok()? };
     Some(rf_win::dock::layout::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })

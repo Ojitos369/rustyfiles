@@ -1610,8 +1610,8 @@ impl FolderView {
 fn drag_ftp_items_out(items: Vec<(String, bool)>) {
     #[cfg(windows)]
     let ui_thread = unsafe {
-        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        let tid = crate::win_ext::ui_thread_id();
+        crate::win_ext::release_mouse_capture();
         tid
     };
     #[cfg(not(windows))]
@@ -1711,8 +1711,8 @@ fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &
 pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
     #[cfg(windows)]
     let ui_thread = unsafe {
-        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        let tid = crate::win_ext::ui_thread_id();
+        crate::win_ext::release_mouse_capture();
         tid
     };
     #[cfg(not(windows))]
@@ -1741,8 +1741,8 @@ pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
         }
         #[cfg(windows)]
         let ui_thread = unsafe {
-            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            let tid = crate::win_ext::ui_thread_id();
+            crate::win_ext::release_mouse_capture();
             tid
         };
         #[cfg(not(windows))]

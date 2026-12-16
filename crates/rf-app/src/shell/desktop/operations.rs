@@ -787,7 +787,7 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
     let files_for_folder = files.clone();
     let (tx, rx) = oneshot::channel::<Outcome>();
     let job = move || {
-        use std::os::windows::process::CommandExt;
+        use crate::win_ext::CommandExt;
         let is_link = program.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
         let (exe, extra, cwd) = if is_link {
             // reading a shortcut is shell work: on the shell thread, never on a worker

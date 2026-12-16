@@ -1558,10 +1558,10 @@ impl QuickSearch {
         let wid = window.window_handle().window_id();
         let me_hwnd = crate::look::window::hwnd_of(window);
         let query = self.input.read(cx).value().to_string();
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let ui_thread = crate::win_ext::ui_thread_id();
         unsafe {
             // Release GPUI's mouse capture so the Windows shell OLE drag loop can take over.
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            crate::win_ext::release_mouse_capture();
         }
         rf_win::dnd::drag_asked();
         let (tx, rx) = futures::channel::oneshot::channel::<Result<u32, String>>();
@@ -1637,6 +1637,12 @@ fn should_close_after_drag(effect: u32, me: isize, front: isize) -> bool {
 }
 
 /// The class and the program of a window, for the log: "Chrome_WidgetWin_1 of chrome.exe".
+#[cfg(not(windows))]
+fn window_owner(hwnd: isize) -> String {
+    format!("window {hwnd:#x}")
+}
+
+#[cfg(windows)]
 fn window_owner(hwnd: isize) -> String {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};

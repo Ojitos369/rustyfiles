@@ -165,7 +165,7 @@ fn read_fast_local_100ns(path: &Path) -> Option<u64> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
+        use crate::win_ext::MetadataExt;
         let md = std::fs::symlink_metadata(path).ok()?;
         wp::precheck(md.file_attributes()).ok()?;
     }

@@ -240,8 +240,21 @@ pub fn save_tracked(cell: &BaselineCell, path: &Path, mine: Table, default_base:
 /// A mutex shared by every process of the user's session that saves this file, so that two saves do not read-modify-write at the
 /// same moment. Waits at most three seconds; if it cannot be had the save goes on without it (the window for a lost change is the few
 /// milliseconds between a read and a rename, against a settings file that would never be saved at all).
+#[cfg(windows)]
 struct FileLock(windows::Win32::Foundation::HANDLE);
 
+// Linux: no named mutex to share (the save goes on without the lock, as it does on Windows when the lock cannot be had).
+#[cfg(not(windows))]
+struct FileLock;
+
+#[cfg(not(windows))]
+impl FileLock {
+    fn acquire(_path: &Path) -> Option<FileLock> {
+        Some(FileLock)
+    }
+}
+
+#[cfg(windows)]
 impl FileLock {
     fn acquire(path: &Path) -> Option<FileLock> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -265,6 +278,7 @@ impl FileLock {
     }
 }
 
+#[cfg(windows)]
 impl Drop for FileLock {
     fn drop(&mut self) {
         use windows::Win32::Foundation::CloseHandle;

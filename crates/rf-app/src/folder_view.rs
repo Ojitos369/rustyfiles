@@ -3637,7 +3637,7 @@ impl FolderView {
             let (tx, mut rx) = mpsc::unbounded::<Msg>();
             std::thread::spawn(move || {
                 #[cfg(windows)]
-                use std::os::windows::fs::MetadataExt;
+                use crate::win_ext::MetadataExt;
                 let mut es = Vec::new();
                 let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
                 for p in paths {
@@ -3769,7 +3769,7 @@ impl FolderView {
                         let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
                         for p in paths {
                             #[cfg(windows)]
-                            use std::os::windows::fs::MetadataExt;
+                            use crate::win_ext::MetadataExt;
                             let Ok(m) = std::fs::metadata(&p) else { continue };
                             let ms = |t: std::io::Result<std::time::SystemTime>| {
                                 t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
@@ -13314,7 +13314,7 @@ mod tagged_hit_tests {
 /// many were sent.
 fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &AtomicBool) -> usize {
     #[cfg(windows)]
-    use std::os::windows::fs::MetadataExt;
+    use crate::win_ext::MetadataExt;
     let ms = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
     let row = |p: &PathBuf| -> Option<(Entry, Arc<std::path::Path>)> {
         let m = std::fs::symlink_metadata(p).ok()?;
