@@ -424,6 +424,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
     let escape_keycodes = find_escape_keycodes(&conn);
     let mut current: Option<TargetState> = None;
     let mut cancelled = false;
+    let mut button_released = false;
 
     loop {
         // Pipeline pointer + keymap queries so each 8 ms tick costs a single roundtrip.
@@ -445,9 +446,9 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
             cancelled = true;
             break;
         }
-        if !ptr.mask.contains(KeyButMask::BUTTON1) {
-            break;
-        }
+        // Still process the release sample's window, coordinates, and modifiers before leaving the
+        // loop so a fast move across windows between two 8 ms ticks lands on the final window.
+        button_released = !ptr.mask.contains(KeyButMask::BUTTON1);
 
         let action = action_atom(
             choose_action(
@@ -483,10 +484,13 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
             }
         }
 
+        if button_released {
+            break;
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
 
-    if cancelled {
+    if cancelled || !button_released {
         if let Some(st) = current.take() {
             send_leave(&conn, source.id, st.target, &atoms);
         }
@@ -1658,6 +1662,119 @@ mod tests {
             assert!(got_drop2, "delayed XdndStatus within timeout must still deliver XdndDrop");
             assert_eq!(handle2.join().unwrap().unwrap(), DropEffect(DROPEFFECT_MOVE));
             let _ = conn.destroy_window(target);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_button_release_processes_final_sample_across_windows_and_outside_targets() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+
+            let win_a = create_mapped_window(&conn, root, 100, 100, 150, 150);
+            let win_b = create_mapped_window(&conn, root, 320, 100, 150, 150);
+            for w in [win_a, win_b] {
+                conn.change_property32(PropMode::REPLACE, w, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            }
+
+            // 1. Move into win_a, then jump to win_b and release in a single XTEST flush so the drag
+            //    loop first sees win_b on the sample where BUTTON1 is already up.
+            xtest_move(&conn, root, 30, 30);
+            let mut btn = xtest_press(&conn, root);
+            let files = vec![PathBuf::from("/tmp/final-sample.txt")];
+            let files_clone = files.clone();
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files_clone));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 160, 160);
+
+            let mut source_win: Window = 0;
+            let mut a_got_leave = false;
+            let mut a_got_drop = false;
+            let mut b_got_enter = false;
+            let mut b_got_pos_xy = 0u32;
+            let mut b_got_drop = false;
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !b_got_drop {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.window == win_a {
+                        if cm.type_ == atoms.XdndEnter {
+                            source_win = d[0];
+                        } else if cm.type_ == atoms.XdndPosition {
+                            send_status(&conn, win_a, source_win, true, atoms.XdndActionCopy, &atoms);
+                            // Flush pointer jump into win_b and button release together.
+                            xtest::fake_input(&conn, MOTION_NOTIFY_EVENT, 0, 0, root, 390, 175, 0).unwrap();
+                            xtest::fake_input(&conn, BUTTON_RELEASE_EVENT, 1, 0, 0, 0, 0, 0).unwrap();
+                            conn.flush().unwrap();
+                            btn.held = false;
+                        } else if cm.type_ == atoms.XdndLeave {
+                            a_got_leave = true;
+                        } else if cm.type_ == atoms.XdndDrop {
+                            a_got_drop = true;
+                        }
+                    } else if cm.window == win_b {
+                        if cm.type_ == atoms.XdndEnter {
+                            b_got_enter = true;
+                            source_win = d[0];
+                        } else if cm.type_ == atoms.XdndPosition {
+                            b_got_pos_xy = d[2];
+                            send_status(&conn, win_b, source_win, true, atoms.XdndActionCopy, &atoms);
+                        } else if cm.type_ == atoms.XdndDrop {
+                            b_got_drop = true;
+                            send_finished(&conn, win_b, source_win, true, atoms.XdndActionCopy, &atoms);
+                        }
+                    }
+                }
+            }
+            assert!(a_got_leave, "previous target must receive XdndLeave when release lands elsewhere");
+            assert!(!a_got_drop, "previous target must not receive XdndDrop");
+            assert!(b_got_enter, "new target under release point must receive XdndEnter");
+            assert_eq!(b_got_pos_xy, pack_xy(390, 175), "new target must receive final coordinates");
+            assert!(b_got_drop, "new target under release point must receive XdndDrop");
+            assert_eq!(handle.join().unwrap().unwrap(), DropEffect(DROPEFFECT_COPY));
+
+            // 2. Jumping out of win_a onto empty root and releasing together must send XdndLeave to win_a.
+            xtest_move(&conn, root, 30, 30);
+            let mut btn2 = xtest_press(&conn, root);
+            let handle2 = std::thread::spawn(move || drag_out(0, 0, &files));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 160, 160);
+            let mut source_win2: Window = 0;
+            let mut a2_got_leave = false;
+            let mut a2_got_drop = false;
+            let deadline2 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline2 && !a2_got_leave {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.window == win_a {
+                        if cm.type_ == atoms.XdndEnter {
+                            source_win2 = d[0];
+                        } else if cm.type_ == atoms.XdndPosition {
+                            send_status(&conn, win_a, source_win2, true, atoms.XdndActionCopy, &atoms);
+                            xtest::fake_input(&conn, MOTION_NOTIFY_EVENT, 0, 0, root, 25, 25, 0).unwrap();
+                            xtest::fake_input(&conn, BUTTON_RELEASE_EVENT, 1, 0, 0, 0, 0, 0).unwrap();
+                            conn.flush().unwrap();
+                            btn2.held = false;
+                        } else if cm.type_ == atoms.XdndLeave {
+                            a2_got_leave = true;
+                        } else if cm.type_ == atoms.XdndDrop {
+                            a2_got_drop = true;
+                        }
+                    }
+                }
+            }
+            assert!(a2_got_leave, "leaving target on release sample must send XdndLeave");
+            assert!(!a2_got_drop, "leaving target on release sample must not send XdndDrop");
+            assert_eq!(handle2.join().unwrap().unwrap(), DropEffect(DROPEFFECT_NONE));
+
+            let _ = conn.destroy_window(win_a);
+            let _ = conn.destroy_window(win_b);
         }
     }
 }
