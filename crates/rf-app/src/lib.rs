@@ -1,8 +1,10 @@
-#[cfg(target_os = "linux")]
-extern crate rf_linux as rf_win;
 //! rustyfiles ve DirectLook'un ortak kodu; iki program da bu kütüphaneyi kullanır.
 
+#[cfg(target_os = "linux")]
+extern crate rf_linux as rf_win;
+
 mod actions;
+#[cfg(windows)]
 mod admin_helper;
 mod torrent_choice;
 mod state_api;
@@ -13,6 +15,7 @@ mod convert_ring;
 mod convert_table;
 mod convert_video;
 mod convert_video_helper;
+#[cfg(windows)]
 mod cursor_blur;
 mod convert_documents;
 mod aliases;
@@ -42,12 +45,17 @@ mod ctx_menu;
 mod nav_anim;
 mod disk_dupes;
 mod disk_usage;
+#[cfg(windows)]
 pub mod dock;
+#[cfg(not(windows))]
+pub mod dock {}
 mod desktop_page;
 mod dock_page;
 mod fluent_menu;
 mod flyout;
+#[cfg(windows)]
 mod glass;
+#[cfg(windows)]
 mod glass_watch;
 mod liquid;
 mod layout_panel;
@@ -71,6 +79,7 @@ mod layouts;
 pub mod look;
 mod image_cache;
 pub mod video_thumb;
+#[cfg(windows)]
 mod video_thumb_helper;
 mod installer;
 mod open_rules_page;
@@ -85,7 +94,11 @@ mod settings;
 mod settings_merge;
 mod sidebar_groups;
 mod shellless;
+#[cfg(windows)]
 pub mod shell;
+#[cfg(not(windows))]
+pub mod shell {}
+#[cfg(windows)]
 mod snip;
 mod sftp_ask;
 mod shell_view;
@@ -99,6 +112,7 @@ mod suggest;
 mod notices;
 mod settings_view;
 mod share;
+#[cfg(windows)]
 mod taskbar_preview;
 mod update_splash;
 mod shelf_view;
