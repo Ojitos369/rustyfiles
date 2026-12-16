@@ -24,7 +24,7 @@ const DROPEFFECT_LINK: u32 = 4;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 const EVENT_STEP: Duration = Duration::from_millis(4);
-const DROP_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
+const DROP_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 const FINISHED_TIMEOUT: Duration = Duration::from_secs(3);
 const TIMESTAMP_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_TREE_DEPTH: usize = 64;
@@ -323,6 +323,16 @@ impl TargetState {
         }
         self.want_position || !rect_contains(self.status_rect.0, self.status_rect.1, x, y)
     }
+
+    /// Marks a new `XdndPosition` as in-flight and clears any earlier acceptance so a drop never
+    /// relies on a stale `XdndStatus` when the latest position goes unanswered.
+    fn note_position_sent(&mut self, x: i16, y: i16, action: Atom) {
+        self.awaiting_status = true;
+        self.accepted = false;
+        self.accepted_action = 0;
+        self.last_sent = Some((x, y, action));
+        self.pending_position = None;
+    }
 }
 
 struct SourceWindow<'a> {
@@ -459,17 +469,14 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
                 send_enter(&conn, source.id, target, &offered_types, &atoms);
                 let mut st = TargetState::new(target);
                 send_position(&conn, source.id, target, ptr.root_x, ptr.root_y, selection_time, action, &atoms);
-                st.awaiting_status = true;
-                st.last_sent = Some((ptr.root_x, ptr.root_y, action));
+                st.note_position_sent(ptr.root_x, ptr.root_y, action);
                 current = Some(st);
             }
         } else if let Some(st) = current.as_mut() {
             if st.should_send_position(ptr.root_x, ptr.root_y, action) {
                 if !st.awaiting_status {
                     send_position(&conn, source.id, st.target, ptr.root_x, ptr.root_y, selection_time, action, &atoms);
-                    st.awaiting_status = true;
-                    st.last_sent = Some((ptr.root_x, ptr.root_y, action));
-                    st.pending_position = None;
+                    st.note_position_sent(ptr.root_x, ptr.root_y, action);
                 } else {
                     st.pending_position = Some((ptr.root_x, ptr.root_y, action));
                 }
@@ -490,20 +497,23 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
         return Ok(DropEffect(DROPEFFECT_NONE));
     };
 
-    // Wait briefly for an in-flight XdndStatus before deciding whether to drop, so fast drags over
-    // a target do not prematurely fall back to XdndLeave.
-    let status_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
+    // Wait for any in-flight XdndStatus before deciding whether to drop; if no answer arrives in
+    // time, treat the target as not accepting rather than dropping on an earlier stale acceptance.
+    let mut status_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
     loop {
         let mut holder = Some(st);
-        let _ = drain_events(&conn, source.id, &atoms, selection_time, &mut holder, &mut payload, None);
+        let waited_on_deferred =
+            drain_events(&conn, source.id, &atoms, selection_time, &mut holder, &mut payload, None);
         st = holder.unwrap();
+        if waited_on_deferred {
+            status_deadline = Instant::now() + DROP_STATUS_TIMEOUT;
+        }
 
         if !st.awaiting_status {
             if let Some((px, py, pact)) = st.pending_position.take() {
                 if st.should_send_position(px, py, pact) {
                     send_position(&conn, source.id, st.target, px, py, selection_time, pact, &atoms);
-                    st.awaiting_status = true;
-                    st.last_sent = Some((px, py, pact));
+                    st.note_position_sent(px, py, pact);
                 }
             }
         }
@@ -513,7 +523,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
         std::thread::sleep(EVENT_STEP);
     }
 
-    if !st.accepted {
+    if st.awaiting_status || !st.accepted {
         send_leave(&conn, source.id, st.target, &atoms);
         if let Some(msg) = payload.failed_error() {
             anyhow::bail!("{msg}");
@@ -776,8 +786,7 @@ fn drain_events(
                         if let Some((px, py, pact)) = st.pending_position.take() {
                             if st.should_send_position(px, py, pact) {
                                 send_position(conn, source, st.target, px, py, selection_time, pact, atoms);
-                                st.awaiting_status = true;
-                                st.last_sent = Some((px, py, pact));
+                                st.note_position_sent(px, py, pact);
                             }
                         }
                     }
@@ -1557,6 +1566,97 @@ mod tests {
             }
             assert!(got_drop);
             assert_eq!(handle.join().unwrap().unwrap(), DropEffect(DROPEFFECT_COPY));
+            let _ = conn.destroy_window(target);
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_unanswered_latest_position_sends_leave_instead_of_dropping_on_stale_accept() {
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+
+            let target = create_mapped_window(&conn, root, 200, 200, 200, 200);
+            conn.change_property32(PropMode::REPLACE, target, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            // 1. Target accepts the first XdndPosition (requesting continuous updates via flag bit 1),
+            //    then goes silent on the second XdndPosition: releasing must time out and send XdndLeave.
+            xtest_move(&conn, root, 30, 30);
+            let mut btn = xtest_press(&conn, root);
+            let files = vec![PathBuf::from("/tmp/stale-accept.txt")];
+            let files_clone = files.clone();
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files_clone));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 240, 240);
+
+            let mut source_win: Window = 0;
+            let mut positions = 0usize;
+            let mut got_leave = false;
+            let mut got_drop = false;
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !got_leave {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        source_win = d[0];
+                    } else if cm.type_ == atoms.XdndPosition {
+                        positions += 1;
+                        if positions == 1 {
+                            // flags = 3: bit 0 (accepted) | bit 1 (want continuous XdndPosition).
+                            send_client_message(&conn, source_win, source_win, atoms.XdndStatus, [target, 3, 0, 0, atoms.XdndActionCopy]);
+                            xtest_move(&conn, root, 310, 310);
+                        } else if positions == 2 {
+                            // Do not answer the second XdndPosition; release button immediately.
+                            xtest_release(&mut btn, root);
+                        }
+                    } else if cm.type_ == atoms.XdndLeave {
+                        got_leave = true;
+                    } else if cm.type_ == atoms.XdndDrop {
+                        got_drop = true;
+                    }
+                }
+            }
+            assert!(positions >= 2, "must send second XdndPosition after movement");
+            assert!(got_leave, "unanswered XdndPosition must fall back to XdndLeave");
+            assert!(!got_drop, "must never send XdndDrop using an earlier stale acceptance");
+            assert_eq!(handle.join().unwrap().unwrap(), DropEffect(DROPEFFECT_NONE));
+
+            // 2. When a delayed XdndStatus arrives after button release (within timeout), its decision wins.
+            xtest_move(&conn, root, 30, 30);
+            let mut btn2 = xtest_press(&conn, root);
+            let handle2 = std::thread::spawn(move || drag_out(0, 0, &files));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+
+            xtest_move(&conn, root, 250, 250);
+            let mut source_win2: Window = 0;
+            let mut pos2 = 0usize;
+            let mut got_drop2 = false;
+            let deadline2 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline2 && !got_drop2 {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        source_win2 = d[0];
+                    } else if cm.type_ == atoms.XdndPosition {
+                        pos2 += 1;
+                        if pos2 == 1 {
+                            xtest_release(&mut btn2, root);
+                            std::thread::sleep(Duration::from_millis(40));
+                            send_status(&conn, target, source_win2, true, atoms.XdndActionMove, &atoms);
+                        }
+                    } else if cm.type_ == atoms.XdndDrop {
+                        got_drop2 = true;
+                        send_finished(&conn, target, source_win2, true, atoms.XdndActionMove, &atoms);
+                    }
+                }
+            }
+            assert!(got_drop2, "delayed XdndStatus within timeout must still deliver XdndDrop");
+            assert_eq!(handle2.join().unwrap().unwrap(), DropEffect(DROPEFFECT_MOVE));
             let _ = conn.destroy_window(target);
         }
     }
