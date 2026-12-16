@@ -1,6 +1,6 @@
 //! Stand-in for `gpui_windows` (the Windows GPU/CPU hybrid renderer and its drag hints) on Linux.
 //! rf-app reaches it through `extern crate rf_linux as gpui_windows;`, so these paths keep their names.
-//! Linux has no hybrid renderer and no OLE drag hint: the state is kept, nothing reads it.
+//! Linux has no hybrid renderer; `dnd_hint::allowed()` forwards the active or just-dropped XDND source mask.
 
 use std::sync::atomic::AtomicBool;
 
@@ -19,14 +19,14 @@ pub mod dnd_hint {
     pub const MOVE: u32 = 2;
     pub const LINK: u32 = 4;
 
-    static HINT: AtomicU32 = AtomicU32::new(NONE);
+    static HINT: AtomicU32 = AtomicU32::new(COPY);
 
     pub fn set(bits: u32) {
         HINT.store(bits, Ordering::Relaxed);
     }
 
     pub fn allowed() -> u32 {
-        HINT.load(Ordering::Relaxed)
+        crate::dnd::allowed_effects()
     }
 
     /// No right button is tracked on Linux, so a drag never asks for the menu.

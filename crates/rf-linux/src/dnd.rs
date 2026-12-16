@@ -1,7 +1,8 @@
 //! Dragging files out of the window on Linux.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
@@ -21,22 +22,68 @@ const DROPEFFECT_NONE: u32 = 0;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const DROPEFFECT_LINK: u32 = 4;
+const DROPEFFECT_ALL: u32 = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+const DROPEFFECT_COPY_ONLY: u32 = DROPEFFECT_COPY | DROPEFFECT_LINK;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 const EVENT_STEP: Duration = Duration::from_millis(4);
 const DROP_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 const FINISHED_TIMEOUT: Duration = Duration::from_secs(3);
 const TIMESTAMP_TIMEOUT: Duration = Duration::from_millis(250);
+const RECENT_DROP_WINDOW_MS: u64 = 1_000;
 const MAX_TREE_DEPTH: usize = 64;
 const XK_ESCAPE: u32 = 0xff1b;
 
 /// Number of outgoing drags currently running (read cheaply on every UI frame).
 static ACTIVE_DRAGS: AtomicUsize = AtomicUsize::new(0);
+/// Allowed drop effects of the outgoing drag currently running (`DROPEFFECT_ALL` or `DROPEFFECT_COPY_ONLY`).
+static ACTIVE_ALLOWED: AtomicU32 = AtomicU32::new(DROPEFFECT_ALL);
+/// Latest modifier keys (`bit 0 = ctrl, bit 1 = shift, bit 2 = alt`) sampled while our drag is running.
+static ACTIVE_KEYS: AtomicU8 = AtomicU8::new(0);
+/// Packed `(tick_ms << 6) | ((allowed & 7) << 3) | (keys & 7)` saved when our drag releases onto an
+/// accepted target, so the UI thread still reads the drop's modifiers and copy-only mask after
+/// `XdndFinished` lets the drag thread exit. `0` means no recent drop from our own drag.
+static RECENT_DROP_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_tick_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    (EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+fn pack_key_bits(ctrl: bool, shift: bool, alt: bool) -> u8 {
+    u8::from(ctrl) | (u8::from(shift) << 1) | (u8::from(alt) << 2)
+}
+
+fn unpack_key_bits(bits: u8) -> (bool, bool, bool) {
+    ((bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0)
+}
+
+fn pack_drop_state(tick_ms: u64, keys: (bool, bool, bool), allowed: u32) -> u64 {
+    let key_bits = u64::from(pack_key_bits(keys.0, keys.1, keys.2) & 0x7);
+    let allowed_bits = u64::from(allowed & 0x7);
+    (tick_ms << 6) | (allowed_bits << 3) | key_bits
+}
+
+fn unpack_drop_state(raw: u64, now_ms: u64) -> Option<((bool, bool, bool), u32)> {
+    if raw == 0 {
+        return None;
+    }
+    let tick_ms = raw >> 6;
+    if tick_ms == 0 || now_ms.saturating_sub(tick_ms) > RECENT_DROP_WINDOW_MS {
+        return None;
+    }
+    let keys = unpack_key_bits((raw & 0x7) as u8);
+    let allowed = ((raw >> 3) & 0x7) as u32;
+    Some((keys, allowed))
+}
 
 struct DragGuard;
 
 impl DragGuard {
-    fn enter() -> Self {
+    fn enter(allowed: u32, initial_keys: (bool, bool, bool)) -> Self {
+        RECENT_DROP_STATE.store(0, Ordering::SeqCst);
+        ACTIVE_ALLOWED.store(allowed, Ordering::SeqCst);
+        ACTIVE_KEYS.store(pack_key_bits(initial_keys.0, initial_keys.1, initial_keys.2), Ordering::SeqCst);
         ACTIVE_DRAGS.fetch_add(1, Ordering::SeqCst);
         Self
     }
@@ -98,6 +145,57 @@ pub fn drag_asked() {}
 
 pub fn our_drag_running() -> bool {
     ACTIVE_DRAGS.load(Ordering::SeqCst) > 0
+}
+
+/// Allowed `DropEffect` mask for the drag currently hovering or just dropped (`COPY | LINK` for
+/// copy-only drags such as archive extractions, `COPY | MOVE | LINK` otherwise). Cheap atomic read.
+pub(crate) fn allowed_effects() -> u32 {
+    if ACTIVE_DRAGS.load(Ordering::Relaxed) > 0 {
+        return ACTIVE_ALLOWED.load(Ordering::Relaxed);
+    }
+    let raw = RECENT_DROP_STATE.load(Ordering::Relaxed);
+    if raw != 0 {
+        if let Some((_, allowed)) = unpack_drop_state(raw, monotonic_tick_ms()) {
+            return allowed;
+        }
+    }
+    DROPEFFECT_ALL
+}
+
+/// Returns `(ctrl, shift, alt)` held at the drop. Uses the last pointer sample saved by our own
+/// outgoing drag when one is running or just dropped; for drags arriving from another program,
+/// queries X11 directly on a short-lived connection (returning all `false` without X11).
+pub fn drop_keys() -> (bool, bool, bool) {
+    let raw = RECENT_DROP_STATE.load(Ordering::SeqCst);
+    if raw != 0 {
+        if let Some((keys, _)) = unpack_drop_state(raw, monotonic_tick_ms()) {
+            return keys;
+        }
+    }
+    if ACTIVE_DRAGS.load(Ordering::SeqCst) > 0 {
+        return unpack_key_bits(ACTIVE_KEYS.load(Ordering::SeqCst));
+    }
+    if is_wayland_session() {
+        return (false, false, false);
+    }
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return (false, false, false);
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return (false, false, false);
+    };
+    let Some(ptr) = conn.query_pointer(screen.root).ok().and_then(|c| c.reply().ok()) else {
+        return (false, false, false);
+    };
+    keys_from_mask(ptr.mask)
+}
+
+fn keys_from_mask(mask: KeyButMask) -> (bool, bool, bool) {
+    (
+        mask.contains(KeyButMask::CONTROL),
+        mask.contains(KeyButMask::SHIFT),
+        mask.contains(KeyButMask::MOD1),
+    )
 }
 
 pub fn drag_out(_owner: isize, _ui_thread: u32, paths: &[PathBuf]) -> anyhow::Result<DropEffect> {
@@ -371,7 +469,9 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
         return Ok(DropEffect(DROPEFFECT_NONE));
     }
 
-    let _guard = DragGuard::enter();
+    let allowed_mask = if copy_only { DROPEFFECT_COPY_ONLY } else { DROPEFFECT_ALL };
+    let mut last_keys = keys_from_mask(initial_ptr.mask);
+    let _guard = DragGuard::enter(allowed_mask, last_keys);
 
     let Ok(atoms_cookie) = XdndAtoms::new(&conn) else {
         return Ok(DropEffect(DROPEFFECT_NONE));
@@ -451,16 +551,11 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
         // Still process the release sample's window, coordinates, and modifiers before leaving the
         // loop so a fast move across windows between two 8 ms ticks lands on the final window.
         button_released = !ptr.mask.contains(KeyButMask::BUTTON1);
+        last_keys = keys_from_mask(ptr.mask);
+        ACTIVE_KEYS.store(pack_key_bits(last_keys.0, last_keys.1, last_keys.2), Ordering::SeqCst);
 
-        let action = action_atom(
-            choose_action(
-                ptr.mask.contains(KeyButMask::SHIFT),
-                ptr.mask.contains(KeyButMask::CONTROL),
-                ptr.mask.contains(KeyButMask::MOD1),
-                copy_only,
-            ),
-            &atoms,
-        );
+        let (ctrl, shift, alt) = last_keys;
+        let action = action_atom(choose_action(shift, ctrl, alt, copy_only), &atoms);
         last_sample = (ptr.root_x, ptr.root_y, action);
         let found = find_xdnd_target(&conn, root, ptr.child, ptr.root_x, ptr.root_y, source.id, &atoms);
 
@@ -584,6 +679,7 @@ fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<Dr
         }
     }
 
+    RECENT_DROP_STATE.store(pack_drop_state(monotonic_tick_ms(), last_keys, allowed_mask), Ordering::SeqCst);
     send_drop(&conn, source.id, st.target, selection_time, &atoms);
 
     let mut finished_effect: Option<DropEffect> = None;
@@ -1083,6 +1179,21 @@ mod tests {
         // 32-bit server millisecond wraparound (~49.7 days).
         assert!(!selection_time_accepts(10, u32::MAX - 5));
         assert!(selection_time_accepts(u32::MAX - 5, 10));
+    }
+
+    #[test]
+    fn drop_state_packing_and_dnd_hint_allowed_keep_hover_hint_separate() {
+        let raw = pack_drop_state(500, (true, false, true), DROPEFFECT_COPY_ONLY);
+        assert_eq!(unpack_drop_state(raw, 500), Some(((true, false, true), DROPEFFECT_COPY_ONLY)));
+        assert_eq!(unpack_drop_state(raw, 500 + RECENT_DROP_WINDOW_MS), Some(((true, false, true), DROPEFFECT_COPY_ONLY)));
+        assert_eq!(unpack_drop_state(raw, 500 + RECENT_DROP_WINDOW_MS + 1), None);
+        assert_eq!(unpack_drop_state(0, 500), None);
+
+        RECENT_DROP_STATE.store(0, Ordering::SeqCst);
+        crate::dnd_hint::set(crate::dnd_hint::COPY);
+        assert_eq!(crate::dnd_hint::allowed(), DROPEFFECT_ALL, "hover hint must not clobber allowed effects");
+        crate::dnd_hint::set(crate::dnd_hint::NONE);
+        assert_eq!(crate::dnd_hint::allowed(), DROPEFFECT_ALL);
     }
 
     // X11 integration tests below drive a headless Xvfb server using XTEST and must never run against
@@ -1992,6 +2103,157 @@ mod tests {
             let _ = conn.destroy_window(inner);
             let _ = conn.destroy_window(top_client);
             let _ = conn.destroy_window(frame);
+        }
+
+        struct KeyGuard<'a> {
+            conn: &'a RustConnection,
+            keycode: u8,
+            held: bool,
+        }
+
+        impl<'a> KeyGuard<'a> {
+            fn press(conn: &'a RustConnection, root: Window, keycode: u8) -> Self {
+                xtest::fake_input(conn, KEY_PRESS_EVENT, keycode, 0, 0, 0, 0, 0).unwrap();
+                conn.flush().unwrap();
+                let _ = conn.query_pointer(root).unwrap().reply();
+                Self { conn, keycode, held: true }
+            }
+
+            fn release(&mut self, root: Window) {
+                if self.held {
+                    xtest::fake_input(self.conn, KEY_RELEASE_EVENT, self.keycode, 0, 0, 0, 0, 0).unwrap();
+                    self.conn.flush().unwrap();
+                    let _ = self.conn.query_pointer(root).unwrap().reply();
+                    self.held = false;
+                }
+            }
+        }
+
+        impl Drop for KeyGuard<'_> {
+            fn drop(&mut self) {
+                if self.held {
+                    let _ = xtest::fake_input(self.conn, KEY_RELEASE_EVENT, self.keycode, 0, 0, 0, 0, 0);
+                    let _ = self.conn.flush();
+                }
+            }
+        }
+
+        fn find_keycode_for_keysym(conn: &RustConnection, keysym: u32) -> Option<u8> {
+            let min = conn.setup().min_keycode;
+            let max = conn.setup().max_keycode;
+            let count = max.saturating_sub(min).saturating_add(1);
+            let reply = conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
+            let per = reply.keysyms_per_keycode as usize;
+            if per == 0 {
+                return None;
+            }
+            reply.keysyms.chunks(per).enumerate().find_map(|(idx, chunk)| {
+                chunk.contains(&keysym).then(|| u8::try_from(usize::from(min) + idx).ok()).flatten()
+            })
+        }
+
+        #[test]
+        #[ignore = "requires Xvfb display (xvfb-run -a cargo test -p rf-linux dnd -- --ignored --test-threads=1)"]
+        fn xdnd_drop_keys_and_allowed_effects_cover_own_drags_copy_only_and_external_fallback() {
+            const XK_SHIFT_L: u32 = 0xffe1;
+            const XK_CONTROL_L: u32 = 0xffe3;
+            const XK_ALT_L: u32 = 0xffe9;
+
+            let (conn, screen_num) = connect_xvfb();
+            let root = conn.setup().roots[screen_num].root;
+            let atoms = XdndAtoms::new(&conn).unwrap().reply().unwrap();
+
+            let shift_kc = find_keycode_for_keysym(&conn, XK_SHIFT_L).expect("Shift_L in Xvfb keymap");
+            let ctrl_kc = find_keycode_for_keysym(&conn, XK_CONTROL_L).expect("Control_L in Xvfb keymap");
+            let alt_kc = find_keycode_for_keysym(&conn, XK_ALT_L).expect("Alt_L in Xvfb keymap");
+
+            // 1. No recent outgoing drag of ours: drop_keys() queries X11 directly for external drags.
+            RECENT_DROP_STATE.store(0, Ordering::SeqCst);
+            assert_eq!(drop_keys(), (false, false, false));
+            let mut ctrl_guard = KeyGuard::press(&conn, root, ctrl_kc);
+            let mut alt_guard = KeyGuard::press(&conn, root, alt_kc);
+            assert_eq!(drop_keys(), (true, false, true));
+            alt_guard.release(root);
+            ctrl_guard.release(root);
+            assert_eq!(drop_keys(), (false, false, false));
+
+            // 2. Normal drag with Shift held at release keeps Shift in drop_keys() even after Shift is
+            //    physically released before the UI thread processes the drop, and allows MOVE.
+            let target = create_mapped_window(&conn, root, 200, 200, 200, 200);
+            conn.change_property32(PropMode::REPLACE, target, atoms.XdndAware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            xtest_move(&conn, root, 30, 30);
+            let mut shift_guard = KeyGuard::press(&conn, root, shift_kc);
+            let mut btn = xtest_press(&conn, root);
+            let files = vec![PathBuf::from("/tmp/keys-shift.txt")];
+            let files_clone = files.clone();
+            let handle = std::thread::spawn(move || drag_out(0, 0, &files_clone));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+            assert_eq!(crate::dnd_hint::allowed(), DROPEFFECT_ALL);
+
+            xtest_move(&conn, root, 260, 260);
+            let mut source_win: Window = 0;
+            let mut got_drop = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !got_drop {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        source_win = d[0];
+                    } else if cm.type_ == atoms.XdndPosition {
+                        assert_eq!(d[4], atoms.XdndActionMove, "Shift must request XdndActionMove");
+                        send_status(&conn, target, source_win, true, atoms.XdndActionMove, &atoms);
+                        xtest_release(&mut btn, root);
+                    } else if cm.type_ == atoms.XdndDrop {
+                        got_drop = true;
+                        send_finished(&conn, target, source_win, true, atoms.XdndActionMove, &atoms);
+                    }
+                }
+            }
+            assert!(got_drop);
+            assert_eq!(handle.join().unwrap().unwrap(), DropEffect(DROPEFFECT_MOVE));
+            shift_guard.release(root);
+            assert_eq!(drop_keys(), (false, true, false), "saved release modifiers must outlive physical key release");
+            assert_eq!(crate::dnd_hint::allowed(), DROPEFFECT_ALL);
+
+            // 3. Copy-only drag forbids MOVE in dnd_hint::allowed() both during the drag and right after drop.
+            xtest_move(&conn, root, 30, 30);
+            let mut ctrl_guard2 = KeyGuard::press(&conn, root, ctrl_kc);
+            let mut btn2 = xtest_press(&conn, root);
+            let handle2 = std::thread::spawn(move || drag_out_copy_only(0, 0, &files));
+            assert!(wait_until_drag_running(Duration::from_secs(2)));
+            crate::dnd_hint::set(crate::dnd_hint::MOVE);
+            assert_eq!(crate::dnd_hint::allowed(), DROPEFFECT_COPY_ONLY, "copy-only drag must omit MOVE while running");
+
+            xtest_move(&conn, root, 260, 260);
+            let mut source_win2: Window = 0;
+            let mut got_drop2 = false;
+            let deadline2 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline2 && !got_drop2 {
+                if let Some(Event::ClientMessage(cm)) = poll_event_timeout(&conn, Duration::from_millis(50)) {
+                    let d = cm.data.as_data32();
+                    if cm.type_ == atoms.XdndEnter {
+                        source_win2 = d[0];
+                    } else if cm.type_ == atoms.XdndPosition {
+                        send_status(&conn, target, source_win2, true, atoms.XdndActionCopy, &atoms);
+                        xtest_release(&mut btn2, root);
+                    } else if cm.type_ == atoms.XdndDrop {
+                        got_drop2 = true;
+                        send_finished(&conn, target, source_win2, true, atoms.XdndActionCopy, &atoms);
+                    }
+                }
+            }
+            assert!(got_drop2);
+            assert_eq!(handle2.join().unwrap().unwrap(), DropEffect(DROPEFFECT_COPY));
+            ctrl_guard2.release(root);
+            assert_eq!(drop_keys(), (true, false, false));
+            assert_eq!(crate::dnd_hint::allowed(), DROPEFFECT_COPY_ONLY, "copy-only restriction must reach post-drop handler");
+
+            RECENT_DROP_STATE.store(0, Ordering::SeqCst);
+            let _ = conn.destroy_window(target);
         }
     }
 }
