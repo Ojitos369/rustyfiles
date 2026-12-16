@@ -6,6 +6,8 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod clipboard;
+pub mod dnd;
 mod gpui_shim;
 mod ops;
 pub mod collate;
@@ -15,6 +17,7 @@ pub mod lockers;
 pub mod platform;
 mod stubs;
 mod thumbnails;
+mod uris;
 
 pub use platform::*;
 pub use stubs::*;
