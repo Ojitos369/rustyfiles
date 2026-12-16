@@ -1,0 +1,77 @@
+//! Stand-in for `gpui_windows` (the Windows GPU/CPU hybrid renderer and its drag hints) on Linux.
+//! rf-app reaches it through `extern crate rf_linux as gpui_windows;`, so these paths keep their names.
+//! Linux has no hybrid renderer and no OLE drag hint: the state is kept, nothing reads it.
+
+use std::sync::atomic::AtomicBool;
+
+pub static KEEP_ACTIVE_LOOK: AtomicBool = AtomicBool::new(false);
+pub static SMOOTH_SCROLL: AtomicBool = AtomicBool::new(false);
+
+/// Accepted and dropped: the Windows frame colour is set by the window manager here.
+pub fn set_frame_dark(_dark: bool) {}
+
+pub mod dnd_hint {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    pub const NONE: u8 = 0;
+    pub const COPY: u8 = 1;
+    pub const MOVE: u8 = 2;
+    pub const LINK: u8 = 4;
+
+    static HINT: AtomicU8 = AtomicU8::new(NONE);
+
+    pub fn set(bits: u8) {
+        HINT.store(bits, Ordering::Relaxed);
+    }
+
+    pub fn allowed() -> u8 {
+        HINT.load(Ordering::Relaxed)
+    }
+
+    /// No right button is tracked on Linux, so a drag never asks for the menu.
+    pub fn right_button() -> bool {
+        false
+    }
+
+    pub fn set_virtual_reader<F>(_read: F) {}
+
+    pub fn set_drop_keeper<F>(_keep: F) {}
+}
+
+pub mod hybrid {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum RendererMode {
+        #[default]
+        Auto,
+        Gpu,
+        Cpu,
+    }
+
+    static MODE: std::sync::Mutex<RendererMode> = std::sync::Mutex::new(RendererMode::Auto);
+    static SWITCHES: AtomicU64 = AtomicU64::new(0);
+    static FAST_START: AtomicBool = AtomicBool::new(false);
+
+    pub fn mode() -> RendererMode {
+        *MODE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_mode(m: RendererMode) {
+        *MODE.lock().unwrap_or_else(|e| e.into_inner()) = m;
+        SWITCHES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn switch_count() -> u64 {
+        SWITCHES.load(Ordering::Relaxed)
+    }
+
+    pub fn set_fast_start(on: bool) {
+        FAST_START.store(on, Ordering::Relaxed);
+    }
+
+    /// No GPU device timing exists on Linux (the video helper treats None as "not measured").
+    pub fn gpu_device_ms() -> Option<u64> {
+        None
+    }
+}

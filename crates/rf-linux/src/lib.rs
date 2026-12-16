@@ -6,6 +6,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod gpui_shim;
 mod ops;
 pub mod collate;
 mod devices;
@@ -17,6 +18,7 @@ mod thumbnails;
 
 pub use platform::*;
 pub use stubs::*;
+pub use gpui_shim::*;
 
 pub use platform::drives::{Drive, DriveKind, list_drives};
 pub use platform::known::{KnownFolder, known_folders};
