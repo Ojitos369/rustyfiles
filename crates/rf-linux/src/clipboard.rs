@@ -584,14 +584,19 @@ mod wl {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    fn run(cmd: &mut Command, input: Option<&[u8]>) -> Option<Vec<u8>> {
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        if let Some(input) = input {
-            child.stdin.take()?.write_all(input).ok()?;
-        }
-        drop(child.stdin.take());
-        let out = child.wait_with_output().ok()?;
+    fn run(cmd: &mut Command) -> Option<Vec<u8>> {
+        let out = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         out.status.success().then_some(out.stdout)
+    }
+
+    /// wl-copy forks a child that keeps serving the clipboard: with its output left open, waiting for that output would
+    /// wait until another program copies, so only its exit is waited for.
+    fn copy(args: &[&str], input: &[u8]) {
+        let Ok(mut child) = Command::new("wl-copy").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input);
+        }
+        let _ = child.wait();
     }
 
     pub(super) fn set(ours: &Ours) {
@@ -604,13 +609,13 @@ mod wl {
             Ours::Png(_) => PNG,
         };
         if let Some(data) = ours.data(format) {
-            run(Command::new("wl-copy").args(["--type", format]), Some(&data));
+            copy(&["--type", format], &data);
         }
     }
 
     pub(super) fn clear() {
         if crate::on_path("wl-copy") {
-            run(Command::new("wl-copy").arg("--clear"), None);
+            copy(&["--clear"], &[]);
         }
     }
 
@@ -619,13 +624,13 @@ mod wl {
         if !crate::on_path("wl-paste") {
             return None;
         }
-        let list = String::from_utf8_lossy(&run(Command::new("wl-paste").arg("--list-types"), None).unwrap_or_default()).into_owned();
+        let list = String::from_utf8_lossy(&run(Command::new("wl-paste").arg("--list-types")).unwrap_or_default()).into_owned();
         let offered: Vec<&str> = list.lines().map(str::trim).collect();
         Some([GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, PNG].into_iter().filter(|f| offered.contains(f)).collect())
     }
 
     pub(super) fn read(format: &str) -> Option<Vec<u8>> {
-        run(Command::new("wl-paste").args(["--no-newline", "--type", format]), None)
+        run(Command::new("wl-paste").args(["--no-newline", "--type", format]))
     }
 }
 
@@ -662,6 +667,27 @@ mod tests {
         assert_eq!(pick_files(&[URI_LIST, KDE_CUT], |f| ours.data(f)), Some((files.clone(), Transfer::Move)));
         assert_eq!(pick_files(&[URI_LIST], |f| ours.data(f)), Some((files, Transfer::Copy)));
         assert_eq!(pick_files(&[UTF8], |f| ours.data(f)), None);
+    }
+
+    /// The in-process clipboard (Wayland without wl-clipboard). Run alone, as the mode is chosen once per process:
+    /// `WAYLAND_DISPLAY=none cargo test -p rf-linux in_memory -- --ignored`
+    #[test]
+    #[ignore]
+    fn in_memory_copy_and_paste_work_inside_the_program() {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() || crate::on_path("wl-copy") || crate::on_path("wl-paste") {
+            eprintln!("skipped: needs WAYLAND_DISPLAY set and no wl-clipboard");
+            return;
+        }
+        let files = odd_paths();
+        let before = sequence();
+        set_files(0, &files, Transfer::Move).unwrap();
+        assert_eq!(sequence(), before + 1);
+        assert!(has_files() && can_paste());
+        assert_eq!(get_files(0).unwrap(), Some((files, Transfer::Move)));
+        clear(0).unwrap();
+        assert_eq!(sequence(), before + 2);
+        assert!(!has_files() && !can_paste());
+        assert_eq!(get_files(0).unwrap(), None);
     }
 
     // -----------------------------------------------------------------------------------------------------------------
