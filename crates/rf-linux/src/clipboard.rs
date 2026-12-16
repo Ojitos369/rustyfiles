@@ -1,7 +1,33 @@
 //! The clipboard's files (copy, cut, paste) on Linux.
+//!
+//! On X11 the clipboard is the CLIPBOARD selection: whoever owns it answers every program that asks for its content, so
+//! one background thread owns a hidden window, serves our files in the formats other file managers read (Nautilus and
+//! Nemo `x-special/gnome-copied-files`, Dolphin `text/uri-list` with `application/x-kde-cutselection`), and asks the
+//! owner when the clipboard is someone else's. The public calls send it a job and wait for the answer; `sequence`,
+//! `has_files` and `can_paste` are called on every frame and only read what the thread last saw.
+//!
+//! ponytail: what we put there is gone when the program ends, as with any X11 program without a clipboard manager
+//! (no SAVE_TARGETS hand-over); add it if people ask to paste after closing rustyfiles.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::Event;
+use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property, SelectionNotifyEvent,
+    SelectionRequestEvent, Timestamp, Window, WindowClass, SELECTION_NOTIFY_EVENT,
+};
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+use x11rb::{CURRENT_TIME, NONE};
+
 use crate::fileops::Transfer;
+use crate::uris;
 
 pub enum Content {
     Png(Vec<u8>),
@@ -9,11 +35,805 @@ pub enum Content {
     Text(String),
 }
 
-pub fn clear(_owner: isize) -> anyhow::Result<()> { Ok(()) }
-pub fn sequence() -> u32 { 0 }
-pub fn set_files(_owner: isize, _paths: &[PathBuf], _kind: Transfer) -> anyhow::Result<()> { Ok(()) }
-pub fn has_files() -> bool { false }
-pub fn can_paste() -> bool { false }
-pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(None) }
-pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> { Ok(None) }
-pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], _png: &[u8]) -> anyhow::Result<()> { Ok(()) }
+/// How long a caller waits for the clipboard thread (an owner that never answers must not hang a copy or a paste).
+const LIMIT: Duration = Duration::from_secs(2);
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+static HAS_FILES: AtomicBool = AtomicBool::new(false);
+static CAN_PASTE: AtomicBool = AtomicBool::new(false);
+static WORKER: OnceLock<Sender<Msg>> = OnceLock::new();
+
+pub fn clear(_owner: isize) -> anyhow::Result<()> {
+    call(|w| w.clear())?
+}
+
+/// Changes every time the clipboard's content changes, by us or by another program.
+pub fn sequence() -> u32 {
+    worker();
+    SEQ.load(Ordering::SeqCst)
+}
+
+pub fn set_files(_owner: isize, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
+    let paths = paths.to_vec();
+    call(move |w| w.set(Ours::Files(paths, kind)))?
+}
+
+pub fn has_files() -> bool {
+    worker();
+    HAS_FILES.load(Ordering::SeqCst)
+}
+
+/// Files, or a picture or text that Paste writes as a new file (as on Windows).
+pub fn can_paste() -> bool {
+    worker();
+    CAN_PASTE.load(Ordering::SeqCst)
+}
+
+pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
+    call(|w| w.get_files())
+}
+
+/// What a clipboard without files gives a folder: text first (as on Windows), else a PNG picture.
+pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> {
+    call(|w| w.get_content())
+}
+
+pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
+    let png = png.to_vec();
+    call(move |w| w.set(Ours::Png(png)))?
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The formats
+// ---------------------------------------------------------------------------------------------------------------------
+
+const GNOME: &str = "x-special/gnome-copied-files";
+const URI_LIST: &str = "text/uri-list";
+const KDE_CUT: &str = "application/x-kde-cutselection";
+const UTF8: &str = "UTF8_STRING";
+const TEXT_PLAIN: &str = "text/plain;charset=utf-8";
+const PNG: &str = "image/png";
+
+/// `copy` or `cut`, then one `file://` URI per line, no newline at the end (what Nautilus writes and reads).
+fn gnome_files(paths: &[PathBuf], kind: Transfer) -> String {
+    let mut s = String::from(if kind == Transfer::Move { "cut" } else { "copy" });
+    for p in paths {
+        s.push('\n');
+        s.push_str(&uris::uri(p));
+    }
+    s
+}
+
+/// The files and the operation of a `x-special/gnome-copied-files` block; `None` without any local file.
+fn parse_gnome(data: &[u8]) -> Option<(Vec<PathBuf>, Transfer)> {
+    let text = String::from_utf8_lossy(data);
+    // (some writers end it with a NUL or a newline)
+    let text = text.trim_matches(|c| c == '\0' || c == '\n' || c == '\r');
+    let (head, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let kind = if head.trim() == "cut" { Transfer::Move } else { Transfer::Copy };
+    let paths = uris::paths(rest);
+    (!paths.is_empty()).then_some((paths, kind))
+}
+
+/// What we hold on the clipboard.
+#[derive(Clone)]
+enum Ours {
+    Files(Vec<PathBuf>, Transfer),
+    Png(Vec<u8>),
+}
+
+impl Ours {
+    /// The formats we offer, best first.
+    fn formats(&self) -> Vec<&'static str> {
+        match self {
+            Ours::Files(_, Transfer::Move) => vec![GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN],
+            Ours::Files(..) => vec![GNOME, URI_LIST, UTF8, TEXT_PLAIN],
+            Ours::Png(_) => vec![PNG],
+        }
+    }
+
+    fn data(&self, format: &str) -> Option<Vec<u8>> {
+        match self {
+            Ours::Files(paths, kind) => match format {
+                GNOME => Some(gnome_files(paths, *kind).into_bytes()),
+                URI_LIST => Some(uris::uri_list(paths).into_bytes()),
+                KDE_CUT if *kind == Transfer::Move => Some(b"1".to_vec()),
+                UTF8 | TEXT_PLAIN => {
+                    use std::os::unix::ffi::OsStrExt;
+                    Some(paths.iter().map(|p| p.as_os_str().as_bytes()).collect::<Vec<_>>().join(&b'\n'))
+                }
+                _ => None,
+            },
+            Ours::Png(png) if format == PNG => Some(png.clone()),
+            Ours::Png(_) => None,
+        }
+    }
+}
+
+/// Files out of what another program offers: GNOME's list first (it says copy or cut), else a URI list, which is a cut
+/// when KDE's marker says `1`.
+fn pick_files(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<(Vec<PathBuf>, Transfer)> {
+    if formats.contains(&GNOME)
+        && let Some(found) = fetch(GNOME).and_then(|d| parse_gnome(&d))
+    {
+        return Some(found);
+    }
+    if !formats.contains(&URI_LIST) {
+        return None;
+    }
+    let paths = uris::paths(&String::from_utf8_lossy(&fetch(URI_LIST)?));
+    if paths.is_empty() {
+        return None;
+    }
+    let cut = formats.contains(&KDE_CUT) && fetch(KDE_CUT).is_some_and(|d| d.trim_ascii() == b"1");
+    Some((paths, if cut { Transfer::Move } else { Transfer::Copy }))
+}
+
+fn pick_content(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Content> {
+    for f in [UTF8, TEXT_PLAIN] {
+        if formats.contains(&f)
+            && let Some(d) = fetch(f)
+        {
+            let text = String::from_utf8_lossy(&d).into_owned();
+            if !text.trim().is_empty() {
+                return Some(Content::Text(text));
+            }
+        }
+    }
+    (formats.contains(&PNG)).then(|| fetch(PNG)).flatten().filter(|d| !d.is_empty()).map(Content::Png)
+}
+
+/// The cache the cheap calls read.
+fn publish(formats: &[&str]) {
+    let files = formats.contains(&GNOME) || formats.contains(&URI_LIST);
+    HAS_FILES.store(files, Ordering::SeqCst);
+    CAN_PASTE.store(files || [UTF8, TEXT_PLAIN, PNG].iter().any(|f| formats.contains(f)), Ordering::SeqCst);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The thread
+// ---------------------------------------------------------------------------------------------------------------------
+
+type Job = Box<dyn FnOnce(&mut Worker) + Send>;
+
+enum Msg {
+    Job(Job),
+    Event(Event),
+}
+
+/// The clipboard thread, started by the first call of this module (so it watches other programs' copies from then on).
+fn worker() -> &'static Sender<Msg> {
+    WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        let events = tx.clone();
+        std::thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(move || Worker::run(events, rx))
+            .expect("clipboard thread");
+        tx
+    })
+}
+
+/// Runs `f` on the clipboard thread and waits for it, at most `LIMIT`.
+fn call<R: Send + 'static>(f: impl FnOnce(&mut Worker) -> R + Send + 'static) -> anyhow::Result<R> {
+    let (tx, rx) = mpsc::channel();
+    worker()
+        .send(Msg::Job(Box::new(move |w| {
+            let _ = tx.send(f(w));
+        })))
+        .map_err(|_| anyhow::anyhow!("clipboard thread is gone"))?;
+    rx.recv_timeout(LIMIT).map_err(|_| anyhow::anyhow!("the clipboard did not answer"))
+}
+
+fn bump() {
+    SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+x11rb::atom_manager! {
+    Atoms: AtomsCookie {
+        CLIPBOARD,
+        TARGETS,
+        MULTIPLE,
+        TIMESTAMP,
+        INCR,
+        ATOM_PAIR,
+        UTF8_STRING,
+        GNOME_FILES: b"x-special/gnome-copied-files",
+        URI_LIST: b"text/uri-list",
+        KDE_CUT: b"application/x-kde-cutselection",
+        TEXT_PLAIN: b"text/plain;charset=utf-8",
+        IMAGE_PNG: b"image/png",
+        RF_CLIP: b"_RUSTYFILES_CLIPBOARD",
+        RF_TIME: b"_RUSTYFILES_TIME",
+    }
+}
+
+struct X {
+    conn: Arc<RustConnection>,
+    win: Window,
+    atoms: Atoms,
+    /// The time of our last SetSelectionOwner (taking or letting go): XFixes tells us of our own change too, and that one
+    /// must not count again (`sequence` went up when we made it).
+    our_change: Timestamp,
+    /// When we took the selection (TIMESTAMP's answer).
+    owned_since: Timestamp,
+}
+
+struct Worker {
+    rx: Receiver<Msg>,
+    /// Jobs that came in while the thread waited on another program; they run after it.
+    later: Vec<Job>,
+    x: Option<X>,
+    ours: Option<Ours>,
+    /// Another program took the clipboard: the cache is read again once the current job is done.
+    stale: bool,
+}
+
+impl Worker {
+    fn run(events: Sender<Msg>, rx: Receiver<Msg>) {
+        let x = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            None
+        } else {
+            X::connect(events).map_err(|e| log::warn!("clipboard: no X11 ({e:#}), the clipboard stays inside the program")).ok()
+        };
+        let mut w = Worker { rx, later: Vec::new(), x, ours: None, stale: true };
+        loop {
+            if w.stale {
+                w.stale = false;
+                w.refresh();
+            }
+            if let Some(job) = (!w.later.is_empty()).then(|| w.later.remove(0)) {
+                job(&mut w);
+                continue;
+            }
+            match w.rx.recv() {
+                Ok(Msg::Job(job)) => job(&mut w),
+                Ok(Msg::Event(e)) => w.handle(e),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Waits for an event `want` picks, handling everything else meanwhile (we keep answering other programs while we wait).
+    fn wait(&mut self, limit: Duration, mut want: impl FnMut(&X, &Event) -> bool) -> Option<Event> {
+        let x = self.x.as_ref()?;
+        let _ = x.conn.flush();
+        let end = Instant::now() + limit;
+        loop {
+            match self.rx.recv_timeout(end.checked_duration_since(Instant::now())?) {
+                Ok(Msg::Job(job)) => self.later.push(job),
+                Ok(Msg::Event(e)) => {
+                    if want(self.x.as_ref()?, &e) {
+                        return Some(e);
+                    }
+                    self.handle(e);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn handle(&mut self, e: Event) {
+        let Some(x) = self.x.as_mut() else { return };
+        match e {
+            Event::SelectionRequest(req) => {
+                if let Some(ours) = &self.ours {
+                    x.answer(&req, ours);
+                } else {
+                    x.refuse(&req);
+                }
+            }
+            Event::SelectionClear(c) if c.selection == x.atoms.CLIPBOARD => self.ours = None,
+            Event::XfixesSelectionNotify(n) if n.selection == x.atoms.CLIPBOARD => {
+                if n.selection_timestamp == x.our_change && (n.owner == x.win || n.owner == NONE) {
+                    return;
+                }
+                if n.owner != x.win {
+                    self.ours = None;
+                }
+                bump();
+                self.stale = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// The server's time, which selections must be set with (ICCCM): an empty append to a property of our window comes
+    /// back as a PropertyNotify that carries it.
+    fn now(&mut self) -> anyhow::Result<Timestamp> {
+        let x = self.x.as_ref().ok_or_else(|| anyhow::anyhow!("no X11"))?;
+        let (win, a) = (x.win, x.atoms.RF_TIME);
+        x.conn.change_property8(PropMode::APPEND, win, a, AtomEnum::STRING, &[])?;
+        match self.wait(LIMIT, |_, e| matches!(e, Event::PropertyNotify(p) if p.window == win && p.atom == a)) {
+            Some(Event::PropertyNotify(p)) => Ok(p.time),
+            _ => anyhow::bail!("the X server did not answer"),
+        }
+    }
+
+    fn set(&mut self, ours: Ours) -> anyhow::Result<()> {
+        if self.x.is_some() {
+            let t = self.now()?;
+            let x = self.x.as_mut().unwrap();
+            x.our_change = t;
+            x.conn.set_selection_owner(x.win, x.atoms.CLIPBOARD, t)?;
+            anyhow::ensure!(x.conn.get_selection_owner(x.atoms.CLIPBOARD)?.reply()?.owner == x.win, "could not take the clipboard");
+            x.owned_since = t;
+        } else {
+            wl::set(&ours);
+        }
+        publish(&ours.formats());
+        self.ours = Some(ours);
+        bump();
+        Ok(())
+    }
+
+    fn clear(&mut self) -> anyhow::Result<()> {
+        self.ours = None;
+        if self.x.is_some() {
+            let t = self.now()?;
+            let x = self.x.as_mut().unwrap();
+            x.our_change = t;
+            x.conn.set_selection_owner(NONE, x.atoms.CLIPBOARD, t)?;
+            x.conn.flush()?;
+        } else {
+            wl::clear();
+        }
+        publish(&[]);
+        bump();
+        Ok(())
+    }
+
+    /// Reads what the clipboard offers again, for the cheap calls.
+    fn refresh(&mut self) {
+        let formats = match &self.ours {
+            Some(ours) => ours.formats(),
+            None if self.x.is_some() => self.formats(Duration::from_millis(500)),
+            None => wl::formats().unwrap_or_default(),
+        };
+        publish(&formats);
+    }
+
+    fn get_files(&mut self) -> Option<(Vec<PathBuf>, Transfer)> {
+        if self.x.is_none() {
+            return wl::formats().map_or_else(|| self.ours_files(), |f| pick_files(&f, wl::read));
+        }
+        if self.ours.is_some() {
+            return self.ours_files();
+        }
+        let formats = self.formats(LIMIT);
+        pick_files(&formats, |f| self.read(f))
+    }
+
+    fn ours_files(&self) -> Option<(Vec<PathBuf>, Transfer)> {
+        match &self.ours {
+            Some(Ours::Files(paths, kind)) => Some((paths.clone(), *kind)),
+            _ => None,
+        }
+    }
+
+    fn get_content(&mut self) -> Option<Content> {
+        let ours = |w: &Self| match &w.ours {
+            Some(Ours::Png(png)) => Some(Content::Png(png.clone())),
+            _ => None,
+        };
+        if self.x.is_none() {
+            return wl::formats().map_or_else(|| ours(self), |f| pick_content(&f, wl::read));
+        }
+        if self.ours.is_some() {
+            return ours(self);
+        }
+        let formats = self.formats(LIMIT);
+        pick_content(&formats, |f| self.read(f))
+    }
+
+    /// The formats another program's clipboard offers that we know (its TARGETS).
+    fn formats(&mut self, limit: Duration) -> Vec<&'static str> {
+        let Some(targets) = self.x.as_ref().map(|x| x.atoms.TARGETS) else { return Vec::new() };
+        let Some((_, data)) = self.convert(targets, limit) else { return Vec::new() };
+        let x = self.x.as_ref().unwrap();
+        let atoms: Vec<Atom> = data.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
+        x.known().into_iter().filter(|(_, a)| atoms.contains(a)).map(|(f, _)| f).collect()
+    }
+
+    fn read(&mut self, format: &str) -> Option<Vec<u8>> {
+        let atom = self.x.as_ref()?.known().into_iter().find(|(f, _)| *f == format)?.1;
+        self.convert(atom, LIMIT).map(|(_, d)| d)
+    }
+
+    /// Asks the clipboard's owner for `target` and reads the answer, in pieces (INCR) when it is large.
+    fn convert(&mut self, target: Atom, limit: Duration) -> Option<(Atom, Vec<u8>)> {
+        let x = self.x.as_ref()?;
+        let (conn, win, prop) = (x.conn.clone(), x.win, x.atoms.RF_CLIP);
+        let (clipboard, incr) = (x.atoms.CLIPBOARD, x.atoms.INCR);
+        conn.delete_property(win, prop).ok()?;
+        conn.convert_selection(win, clipboard, target, prop, CURRENT_TIME).ok()?;
+        let Event::SelectionNotify(n) = self.wait(limit, |_, e| {
+            matches!(e, Event::SelectionNotify(n) if n.requestor == win && n.selection == clipboard && n.target == target)
+        })?
+        else {
+            return None;
+        };
+        if n.property == NONE {
+            return None;
+        }
+        let reply = conn.get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()?;
+        if reply.type_ != incr {
+            return Some((reply.type_, reply.value));
+        }
+        // INCR: the owner writes the data in pieces, each after we delete the last one, and ends with an empty one.
+        let _ = conn.flush();
+        let mut data = Vec::new();
+        loop {
+            self.wait(limit, |_, e| matches!(e, Event::PropertyNotify(p) if p.window == win && p.atom == prop && p.state == Property::NEW_VALUE))?;
+            let part = conn.get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()?;
+            if part.value.is_empty() {
+                return Some((part.type_, data));
+            }
+            data.extend_from_slice(&part.value);
+            let _ = conn.flush();
+        }
+    }
+}
+
+impl X {
+    fn connect(events: Sender<Msg>) -> anyhow::Result<X> {
+        let (conn, screen) = x11rb::connect(None)?;
+        let conn = Arc::new(conn);
+        let root = conn.setup().roots[screen].root;
+        let atoms = Atoms::new(&*conn)?.reply()?;
+        let win = conn.generate_id()?;
+        conn.create_window(0, win, root, -1, -1, 1, 1, 0, WindowClass::INPUT_OUTPUT, 0,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE))?;
+        conn.xfixes_query_version(5, 0)?.reply()?;
+        conn.xfixes_select_selection_input(win, atoms.CLIPBOARD,
+            SelectionEventMask::SET_SELECTION_OWNER | SelectionEventMask::SELECTION_WINDOW_DESTROY | SelectionEventMask::SELECTION_CLIENT_CLOSE)?;
+        conn.flush()?;
+        // Events come in on their own thread so the clipboard thread can wait on one channel for both jobs and events.
+        let reader = conn.clone();
+        std::thread::Builder::new().name("clipboard-x11".into()).spawn(move || {
+            while let Ok(e) = reader.wait_for_event() {
+                if events.send(Msg::Event(e)).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok(X { conn, win, atoms, our_change: CURRENT_TIME, owned_since: CURRENT_TIME })
+    }
+
+    fn known(&self) -> [(&'static str, Atom); 6] {
+        let a = &self.atoms;
+        [(GNOME, a.GNOME_FILES), (URI_LIST, a.URI_LIST), (KDE_CUT, a.KDE_CUT), (UTF8, a.UTF8_STRING), (TEXT_PLAIN, a.TEXT_PLAIN), (PNG, a.IMAGE_PNG)]
+    }
+
+    fn answer(&self, req: &SelectionRequestEvent, ours: &Ours) {
+        // (an old client that names no property wants the answer in the one named like the target)
+        let prop = if req.property == NONE { req.target } else { req.property };
+        let ok = if req.target == self.atoms.MULTIPLE {
+            self.multiple(req.requestor, prop, ours)
+        } else {
+            self.write(req.requestor, prop, req.target, ours)
+        };
+        self.notify(req, if ok { prop } else { NONE });
+    }
+
+    fn refuse(&self, req: &SelectionRequestEvent) {
+        self.notify(req, NONE);
+    }
+
+    fn notify(&self, req: &SelectionRequestEvent, property: Atom) {
+        let ev = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: req.time,
+            requestor: req.requestor,
+            selection: req.selection,
+            target: req.target,
+            property,
+        };
+        let _ = self.conn.send_event(false, req.requestor, EventMask::NO_EVENT, ev);
+        let _ = self.conn.flush();
+    }
+
+    /// Writes `target` of what we hold into `prop` of the requestor's window; false when we do not have it.
+    fn write(&self, requestor: Window, prop: Atom, target: Atom, ours: &Ours) -> bool {
+        let a = &self.atoms;
+        let c = &self.conn;
+        if target == a.TARGETS {
+            let mut list = vec![a.TARGETS, a.MULTIPLE, a.TIMESTAMP];
+            list.extend(self.known().into_iter().filter(|(f, _)| ours.formats().contains(f)).map(|(_, t)| t));
+            return c.change_property32(PropMode::REPLACE, requestor, prop, AtomEnum::ATOM, &list).is_ok();
+        }
+        if target == a.TIMESTAMP {
+            return c.change_property32(PropMode::REPLACE, requestor, prop, AtomEnum::INTEGER, &[self.owned_since]).is_ok();
+        }
+        let Some((format, _)) = self.known().into_iter().find(|(_, t)| *t == target) else { return false };
+        let Some(data) = ours.data(format) else { return false };
+        // ponytail: no INCR when we send: data larger than one request (16 MiB with BIG-REQUESTS, a huge PNG) is refused.
+        // Add the PropertyNotify-driven sending if pictures that big must be pasted elsewhere.
+        if data.len() + 64 > c.maximum_request_bytes() {
+            return false;
+        }
+        // (the type is the target itself, as GTK and Qt write it; UTF8_STRING is its own type too)
+        c.change_property8(PropMode::REPLACE, requestor, prop, target, &data).is_ok()
+    }
+
+    /// MULTIPLE: the requestor's property holds pairs of (target, property); each is written, and a pair we cannot give
+    /// gets its property set to None, as ICCCM asks.
+    fn multiple(&self, requestor: Window, prop: Atom, ours: &Ours) -> bool {
+        let Some(reply) = self.conn.get_property(false, requestor, prop, self.atoms.ATOM_PAIR, 0, u32::MAX / 4).ok().and_then(|c| c.reply().ok()) else { return false };
+        let Some(pairs) = reply.value32() else { return false };
+        let mut pairs: Vec<u32> = pairs.collect();
+        for pair in pairs.chunks_exact_mut(2) {
+            if pair[0] == self.atoms.MULTIPLE || !self.write(requestor, pair[1], pair[0], ours) {
+                pair[1] = NONE;
+            }
+        }
+        self.conn.change_property32(PropMode::REPLACE, requestor, prop, self.atoms.ATOM_PAIR, &pairs).is_ok()
+    }
+}
+
+/// Wayland, or no X server: the clipboard lives in this process (copy and paste inside the program work), and `wl-copy`
+/// / `wl-paste` (wl-clipboard), when installed, carry it to and from other programs.
+///
+/// ponytail: no watching other programs' copies here, so `sequence` only moves with our own changes (a cut stays drawn
+/// faded after another program copies) and `has_files`/`can_paste` only know our content; Paste still asks wl-paste.
+/// `wl-copy` offers one type per call, so a copy goes out as `text/uri-list` and a cut as GNOME's list. Never tried on a
+/// Wayland session; a native wl_data_device client is the upgrade.
+mod wl {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn run(cmd: &mut Command) -> Option<Vec<u8>> {
+        let out = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }
+
+    /// wl-copy forks a child that keeps serving the clipboard: with its output left open, waiting for that output would
+    /// wait until another program copies, so only its exit is waited for.
+    fn copy(args: &[&str], input: &[u8]) {
+        let Ok(mut child) = Command::new("wl-copy").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input);
+        }
+        let _ = child.wait();
+    }
+
+    pub(super) fn set(ours: &Ours) {
+        if !crate::on_path("wl-copy") {
+            return;
+        }
+        let format = match ours {
+            Ours::Files(_, Transfer::Move) => GNOME,
+            Ours::Files(..) => URI_LIST,
+            Ours::Png(_) => PNG,
+        };
+        if let Some(data) = ours.data(format) {
+            copy(&["--type", format], &data);
+        }
+    }
+
+    pub(super) fn clear() {
+        if crate::on_path("wl-copy") {
+            copy(&["--clear"], &[]);
+        }
+    }
+
+    /// The formats we know among what the clipboard offers; `None` without wl-paste.
+    pub(super) fn formats() -> Option<Vec<&'static str>> {
+        if !crate::on_path("wl-paste") {
+            return None;
+        }
+        let list = String::from_utf8_lossy(&run(Command::new("wl-paste").arg("--list-types")).unwrap_or_default()).into_owned();
+        let offered: Vec<&str> = list.lines().map(str::trim).collect();
+        Some([GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, PNG].into_iter().filter(|f| offered.contains(f)).collect())
+    }
+
+    pub(super) fn read(format: &str) -> Option<Vec<u8>> {
+        run(Command::new("wl-paste").args(["--no-newline", "--type", format]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn odd_paths() -> Vec<PathBuf> {
+        vec![PathBuf::from("/home/me/a b.txt"), PathBuf::from("/tmp/ñandú #1%.png"), PathBuf::from("/tmp/日本")]
+    }
+
+    #[test]
+    fn gnome_files_go_out_and_come_back() {
+        let files = odd_paths();
+        let copy = gnome_files(&files, Transfer::Copy);
+        assert!(copy.starts_with("copy\nfile:///home/me/a%20b.txt\nfile:///tmp/"), "{copy}");
+        assert!(!copy.ends_with('\n'));
+        assert_eq!(parse_gnome(copy.as_bytes()), Some((files.clone(), Transfer::Copy)));
+        let cut = gnome_files(&files, Transfer::Move);
+        assert!(cut.starts_with("cut\n"));
+        assert_eq!(parse_gnome(cut.as_bytes()), Some((files.clone(), Transfer::Move)));
+        // what other writers add at the end is read the same
+        assert_eq!(parse_gnome(format!("{cut}\n\0").as_bytes()), Some((files, Transfer::Move)));
+        assert_eq!(parse_gnome(b"copy\n"), None);
+        assert_eq!(parse_gnome(b"copy\nhttp://example.com/"), None);
+    }
+
+    #[test]
+    fn files_are_picked_from_gnome_first_then_a_uri_list_with_kde_cut() {
+        let files = odd_paths();
+        let ours = Ours::Files(files.clone(), Transfer::Move);
+        let all = ours.formats();
+        assert_eq!(pick_files(&all, |f| ours.data(f)), Some((files.clone(), Transfer::Move)));
+        assert_eq!(pick_files(&[URI_LIST, KDE_CUT], |f| ours.data(f)), Some((files.clone(), Transfer::Move)));
+        assert_eq!(pick_files(&[URI_LIST], |f| ours.data(f)), Some((files, Transfer::Copy)));
+        assert_eq!(pick_files(&[UTF8], |f| ours.data(f)), None);
+    }
+
+    /// The in-process clipboard (Wayland without wl-clipboard). Run alone, as the mode is chosen once per process:
+    /// `WAYLAND_DISPLAY=none cargo test -p rf-linux in_memory -- --ignored`
+    #[test]
+    #[ignore]
+    fn in_memory_copy_and_paste_work_inside_the_program() {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() || crate::on_path("wl-copy") || crate::on_path("wl-paste") {
+            eprintln!("skipped: needs WAYLAND_DISPLAY set and no wl-clipboard");
+            return;
+        }
+        let files = odd_paths();
+        let before = sequence();
+        set_files(0, &files, Transfer::Move).unwrap();
+        assert_eq!(sequence(), before + 1);
+        assert!(has_files() && can_paste());
+        assert_eq!(get_files(0).unwrap(), Some((files, Transfer::Move)));
+        clear(0).unwrap();
+        assert_eq!(sequence(), before + 2);
+        assert!(!has_files() && !can_paste());
+        assert_eq!(get_files(0).unwrap(), None);
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Against a real X server, with xclip as the other program. Run under Xvfb, never on the desktop's display:
+    // `env -u WAYLAND_DISPLAY xvfb-run -a cargo test -p rf-linux clipboard -- --ignored --test-threads=1`
+    // -----------------------------------------------------------------------------------------------------------------
+
+    /// Whether the X tests can run here: xclip is installed and the display is not the desktop's.
+    fn xvfb() -> bool {
+        let display = std::env::var("DISPLAY").unwrap_or_default();
+        if display.is_empty() || display == ":0" || std::env::var_os("WAYLAND_DISPLAY").is_some() || !crate::on_path("xclip") {
+            eprintln!("skipped: needs xclip and Xvfb (xvfb-run -a), never the desktop's display");
+            return false;
+        }
+        true
+    }
+
+    fn xclip_out(target: &str) -> String {
+        let out = std::process::Command::new("xclip").args(["-o", "-selection", "clipboard", "-t", target]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// xclip takes the clipboard with `data` as `target` and keeps serving it in the background (killed by the guard).
+    struct Xclip(std::process::Child);
+    impl Drop for Xclip {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    fn xclip_in(target: &str, data: &str) -> Xclip {
+        use std::io::Write;
+        let mut child = std::process::Command::new("xclip")
+            .args(["-i", "-selection", "clipboard", "-t", target, "-quiet"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data.as_bytes()).unwrap();
+        Xclip(child)
+    }
+
+    fn until(what: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            if what() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        what()
+    }
+
+    #[test]
+    #[ignore]
+    fn x11_other_programs_read_our_files() {
+        if !xvfb() {
+            return;
+        }
+        let files = odd_paths();
+        set_files(0, &files, Transfer::Move).unwrap();
+        assert_eq!(xclip_out(GNOME), gnome_files(&files, Transfer::Move));
+        assert_eq!(xclip_out(URI_LIST), uris::uri_list(&files));
+        assert_eq!(xclip_out(KDE_CUT), "1");
+        let targets = xclip_out("TARGETS");
+        for t in ["TARGETS", GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN] {
+            assert!(targets.lines().any(|l| l == t), "{t} missing from {targets}");
+        }
+        assert_eq!(xclip_out(UTF8), "/home/me/a b.txt\n/tmp/ñandú #1%.png\n/tmp/日本");
+        set_files(0, &files, Transfer::Copy).unwrap();
+        assert!(xclip_out(GNOME).starts_with("copy\n"));
+        assert!(!xclip_out("TARGETS").contains(KDE_CUT));
+        // ours comes back without asking X
+        assert_eq!(get_files(0).unwrap(), Some((files, Transfer::Copy)));
+    }
+
+    #[test]
+    #[ignore]
+    fn x11_sequence_and_cache_follow_every_change_and_paste_reads_others() {
+        if !xvfb() {
+            return;
+        }
+        let files = odd_paths();
+        let before = sequence();
+        set_files(0, &files, Transfer::Copy).unwrap();
+        let ours = sequence();
+        assert_eq!(ours, before + 1);
+        assert!(has_files() && can_paste());
+        // our own ownership change, seen by XFixes later, does not count again
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(sequence(), ours);
+
+        // another program cuts files
+        let cut = gnome_files(&files[..1], Transfer::Move);
+        let xclip = xclip_in(GNOME, &cut);
+        assert!(until(|| sequence() != ours), "sequence did not move when xclip took the clipboard");
+        assert!(until(|| has_files() && can_paste()));
+        assert_eq!(get_files(0).unwrap(), Some((files[..1].to_vec(), Transfer::Move)));
+        drop(xclip);
+
+        // another program copies text: no files, but it can be pasted
+        let seq = sequence();
+        let xclip = xclip_in(UTF8, "hello ñ");
+        assert!(until(|| sequence() != seq));
+        assert!(until(|| !has_files() && can_paste()));
+        assert_eq!(get_files(0).unwrap(), None);
+        assert!(matches!(get_content(0).unwrap(), Some(Content::Text(t)) if t == "hello ñ"));
+        drop(xclip);
+
+        // clear empties it, counted once
+        set_files(0, &files, Transfer::Copy).unwrap();
+        let seq = sequence();
+        clear(0).unwrap();
+        assert_eq!(sequence(), seq + 1);
+        assert_eq!(get_files(0).unwrap(), None);
+        assert!(!has_files() && !can_paste());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(sequence(), seq + 1);
+        assert!(xclip_out("TARGETS").is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn x11_a_large_answer_is_read_in_pieces() {
+        if !xvfb() {
+            return;
+        }
+        // 3 MB is more than xclip sends in one property, so it answers with INCR
+        let text: String = "0123456789abcdef".repeat(3 << 16);
+        let _xclip = xclip_in(UTF8, &text);
+        assert!(until(|| can_paste() && !has_files()));
+        assert!(matches!(get_content(0).unwrap(), Some(Content::Text(t)) if t == text));
+    }
+
+    #[test]
+    #[ignore]
+    fn x11_a_picture_is_served_as_png() {
+        if !xvfb() {
+            return;
+        }
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+        set_image(0, 1, 1, &[0; 4], &png).unwrap();
+        let out = std::process::Command::new("xclip").args(["-o", "-selection", "clipboard", "-t", PNG]).output().unwrap();
+        assert_eq!(out.stdout, png);
+        assert!(!has_files() && can_paste());
+        assert!(matches!(get_content(0).unwrap(), Some(Content::Png(p)) if p == png));
+    }
+}
