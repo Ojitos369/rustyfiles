@@ -37,6 +37,8 @@ pub enum Content {
 
 /// How long a caller waits for the clipboard thread (an owner that never answers must not hang a copy or a paste).
 const LIMIT: Duration = Duration::from_secs(2);
+/// Total deadline for an INCR transfer so a trickling owner cannot stall the clipboard thread indefinitely.
+const INCR_LIMIT: Duration = Duration::from_secs(10);
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 static HAS_FILES: AtomicBool = AtomicBool::new(false);
@@ -215,7 +217,23 @@ fn publish(formats: &[&str]) {
 // The thread
 // ---------------------------------------------------------------------------------------------------------------------
 
-type Job = Box<dyn FnOnce(&mut Worker) + Send>;
+struct Job {
+    deadline: Instant,
+    run: Box<dyn FnOnce(&mut Worker) + Send>,
+}
+
+impl Job {
+    fn new(deadline: Instant, f: impl FnOnce(&mut Worker) + Send + 'static) -> Self {
+        Self { deadline, run: Box::new(f) }
+    }
+
+    /// Runs the job only if its caller has not already timed out waiting for it.
+    fn run_if_fresh(self, w: &mut Worker) {
+        if Instant::now() < self.deadline {
+            (self.run)(w);
+        }
+    }
+}
 
 enum Msg {
     Job(Job),
@@ -238,12 +256,14 @@ fn worker() -> &'static Sender<Msg> {
 /// Runs `f` on the clipboard thread and waits for it, at most `LIMIT`.
 fn call<R: Send + 'static>(f: impl FnOnce(&mut Worker) -> R + Send + 'static) -> anyhow::Result<R> {
     let (tx, rx) = mpsc::channel();
+    let deadline = Instant::now() + LIMIT;
     worker()
-        .send(Msg::Job(Box::new(move |w| {
+        .send(Msg::Job(Job::new(deadline, move |w| {
             let _ = tx.send(f(w));
         })))
         .map_err(|_| anyhow::anyhow!("clipboard thread is gone"))?;
-    rx.recv_timeout(LIMIT).map_err(|_| anyhow::anyhow!("the clipboard did not answer"))
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| anyhow::anyhow!("the clipboard did not answer"))
 }
 
 fn bump() {
@@ -304,11 +324,11 @@ impl Worker {
                 w.refresh();
             }
             if let Some(job) = (!w.later.is_empty()).then(|| w.later.remove(0)) {
-                job(&mut w);
+                job.run_if_fresh(&mut w);
                 continue;
             }
             match w.rx.recv() {
-                Ok(Msg::Job(job)) => job(&mut w),
+                Ok(Msg::Job(job)) => job.run_if_fresh(&mut w),
                 Ok(Msg::Event(e)) => w.handle(e),
                 Err(_) => return,
             }
@@ -477,6 +497,10 @@ impl Worker {
 
     /// Asks the clipboard's owner for `target` and reads the answer, in pieces (INCR) when it is large.
     fn convert(&mut self, target: Atom, limit: Duration) -> Option<(Atom, Vec<u8>)> {
+        self.convert_with_incr_limit(target, limit, INCR_LIMIT)
+    }
+
+    fn convert_with_incr_limit(&mut self, target: Atom, limit: Duration, incr_limit: Duration) -> Option<(Atom, Vec<u8>)> {
         let x = self.x.as_ref()?;
         let (conn, win, prop) = (x.conn.clone(), x.win, x.atoms.RF_CLIP);
         let (clipboard, incr) = (x.atoms.CLIPBOARD, x.atoms.INCR);
@@ -496,10 +520,13 @@ impl Worker {
             return Some((reply.type_, reply.value));
         }
         // INCR: the owner writes the data in pieces, each after we delete the last one, and ends with an empty one.
+        // Bound the whole transfer by `incr_limit` so a trickling owner cannot reset the timeout forever.
         let _ = conn.flush();
+        let incr_end = Instant::now() + incr_limit;
         let mut data = Vec::new();
         loop {
-            self.wait(limit, |_, e| matches!(e, Event::PropertyNotify(p) if p.window == win && p.atom == prop && p.state == Property::NEW_VALUE))?;
+            let left = incr_end.checked_duration_since(Instant::now())?;
+            self.wait(left.min(limit), |_, e| matches!(e, Event::PropertyNotify(p) if p.window == win && p.atom == prop && p.state == Property::NEW_VALUE))?;
             let part = conn.get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()?;
             if part.value.is_empty() {
                 return Some((part.type_, data));
@@ -754,6 +781,25 @@ mod tests {
         assert_eq!(state.0, 2);
     }
 
+    #[test]
+    fn expired_job_is_dropped_without_running() {
+        let (_tx, rx) = mpsc::channel();
+        let kept = odd_paths();
+        let mut w = Worker { rx, later: Vec::new(), x: None, ours: Some(Ours::Files(kept.clone(), Transfer::Copy)), stale: false };
+
+        let expired = Job::new(Instant::now() - Duration::from_millis(1), |w| {
+            w.ours = None;
+        });
+        expired.run_if_fresh(&mut w);
+        assert_eq!(w.ours_files(), Some((kept, Transfer::Copy)));
+
+        let fresh = Job::new(Instant::now() + Duration::from_secs(5), |w| {
+            w.ours = None;
+        });
+        fresh.run_if_fresh(&mut w);
+        assert_eq!(w.ours_files(), None);
+    }
+
     /// The in-process clipboard (Wayland without wl-clipboard). Run alone, as the mode is chosen once per process:
     /// `WAYLAND_DISPLAY=none cargo test -p rf-linux in_memory -- --ignored`
     #[test]
@@ -920,5 +966,70 @@ mod tests {
         assert_eq!(out.stdout, png);
         assert!(!has_files() && can_paste());
         assert!(matches!(get_content(0).unwrap(), Some(Content::Png(p)) if p == png));
+    }
+
+    #[test]
+    #[ignore]
+    fn x11_incr_transfer_stops_at_total_deadline() {
+        if !xvfb() {
+            return;
+        }
+        // A trickling owner sends one small INCR chunk every 40 ms forever: per-chunk timeout (2 s) would never fire,
+        // so the total INCR deadline must cut it off.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_owner = stop.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let owner_thread = std::thread::spawn(move || {
+            let (conn, screen) = x11rb::connect(None).unwrap();
+            let root = conn.setup().roots[screen].root;
+            let atoms = Atoms::new(&conn).unwrap().reply().unwrap();
+            let win = conn.generate_id().unwrap();
+            conn.create_window(0, win, root, -1, -1, 1, 1, 0, WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new()).unwrap();
+            conn.set_selection_owner(win, atoms.CLIPBOARD, CURRENT_TIME).unwrap();
+            conn.flush().unwrap();
+            let _ = ready_tx.send(());
+
+            while !stop_owner.load(Ordering::SeqCst) {
+                match conn.poll_for_event().unwrap() {
+                    Some(Event::SelectionRequest(req)) if req.target == atoms.UTF8_STRING => {
+                        let prop = if req.property == NONE { req.target } else { req.property };
+                        let _ = conn.change_property32(PropMode::REPLACE, req.requestor, prop, atoms.INCR, &[1024]);
+                        let ev = SelectionNotifyEvent {
+                            response_type: SELECTION_NOTIFY_EVENT,
+                            sequence: 0,
+                            time: req.time,
+                            requestor: req.requestor,
+                            selection: req.selection,
+                            target: req.target,
+                            property: prop,
+                        };
+                        let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, ev);
+                        let _ = conn.flush();
+                        while !stop_owner.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(40));
+                            let _ = conn.change_property8(PropMode::REPLACE, req.requestor, prop, atoms.UTF8_STRING, b"chunk");
+                            let _ = conn.flush();
+                        }
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        ready_rx.recv().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let x = X::connect(tx).unwrap();
+        let utf8 = x.atoms.UTF8_STRING;
+        let mut w = Worker { rx, later: Vec::new(), x: Some(x), ours: None, stale: false };
+        let start = Instant::now();
+        let res = w.convert_with_incr_limit(utf8, LIMIT, Duration::from_millis(200));
+        let elapsed = start.elapsed();
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = owner_thread.join();
+
+        assert!(res.is_none(), "trickling INCR transfer should time out");
+        assert!(elapsed < Duration::from_secs(1), "INCR transfer took too long: {elapsed:?}");
     }
 }
