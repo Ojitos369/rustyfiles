@@ -264,6 +264,8 @@ pub mod default_fm {
     use std::path::PathBuf;
 
     pub const APP_NAME: &str = "rustyfiles";
+    pub fn open_place_in_explorer(_arg: &str) -> bool { false }
+    pub fn is_shell_place(_arg: &str) -> bool { false }
     pub const CLASSES: &str = "";
 
     #[derive(Debug, Clone)]
@@ -350,6 +352,7 @@ pub mod default_fm {
 pub mod desktop {
     pub mod cover {
         pub fn is_cover(_hwnd: isize) -> bool { false }
+        pub fn activate(_hwnd: isize) {}
     }
     pub mod regnotify {
         use std::sync::Arc;
@@ -398,6 +401,9 @@ pub mod dnd {
     }
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct DropEffect(pub u32);
+    pub fn drag_out_deferred(_owner: isize, _ui_thread: u32, _ready: std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>) -> anyhow::Result<DropEffect> {
+        anyhow::bail!("drag out is Windows only for now")
+    }
     pub fn drag_asked() {}
     pub fn our_drag_running() -> bool { false }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
@@ -499,6 +505,69 @@ pub mod dock {
 pub mod engine_guard {
     pub fn shell_present() -> bool { true }
     pub fn not_run_without_shell(_name: &str) -> bool { false }
+    /// What a file operation was doing when it needed the Windows shell (rf-app's messages are keyed by it).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Op { Copy, Move, RecycleDelete, RestoreFromBin, DeleteFromBin, PermanentDelete, Rename }
+
+    impl Op {
+        pub fn what(self) -> &'static str {
+            match self {
+                Op::Rename => "Renaming",
+                Op::PermanentDelete => "Deleting some of these items",
+                Op::RecycleDelete => "Moving to the Recycle Bin",
+                Op::Copy => "This copy",
+                Op::Move => "This move",
+                Op::RestoreFromBin => "Restoring from the Recycle Bin",
+                Op::DeleteFromBin => "Deleting in the Recycle Bin",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct NoShellEngine {
+        pub op: Op,
+    }
+
+    impl std::fmt::Display for NoShellEngine {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} needs the Windows shell (Explorer), and no shell is running. Nothing was changed.", self.op.what())
+        }
+    }
+
+    impl std::error::Error for NoShellEngine {}
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PartlyDone {
+        pub op: Op,
+        pub left: Option<usize>,
+    }
+
+    impl std::fmt::Display for PartlyDone {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let items = match self.left {
+                Some(1) => "1 item".to_string(),
+                Some(n) => format!("{n} items"),
+                None => "Some items".to_string(),
+            };
+            write!(f, "{items} could not be done; the rest was done. No shell is running to show details.")
+        }
+    }
+
+    impl std::error::Error for PartlyDone {}
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EngineStalled {
+        pub op: Op,
+        pub waited: std::time::Duration,
+    }
+
+    impl std::fmt::Display for EngineStalled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} did not start within {} s; the shell may be stuck.", self.op.what(), self.waited.as_secs())
+        }
+    }
+
+    impl std::error::Error for EngineStalled {}
 }
 
 pub mod ethernet {}
@@ -509,6 +578,7 @@ pub mod everything {
     pub fn available() -> bool { false }
     pub fn folder_sizes(_dirs: &[PathBuf]) -> HashMap<PathBuf, u64> { HashMap::new() }
     pub fn forget(_parent: &Path) {}
+    pub fn search(_pattern: &str, _dirs_only: bool, _max: usize) -> Vec<(PathBuf, bool)> { Vec::new() }
 }
 
 pub mod explorer_catch {
@@ -569,6 +639,7 @@ pub mod glass {
     pub enum CaptureMode { #[default] Off, Affinity, Legacy }
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub enum GlassState { #[default] Off, Starting, Running, Failed(String) }
+    pub fn set_tint_opacity_override(_v: Option<f32>) {}
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct LookParams {
         pub frost: f32,
@@ -605,6 +676,8 @@ pub mod hotkey {
     impl std::error::Error for HotkeyError {}
     pub fn set_handler(_f: impl Fn() + Send + 'static) {}
     pub fn set(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
+    pub fn set_second(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
+    pub fn set_second_handler(_f: impl Fn() + Send + 'static) {}
 }
 
 pub mod indexer {
@@ -621,6 +694,17 @@ pub mod indexer {
     pub fn search(_query: &str, _under: &Path, _include_hidden: bool, _max: usize) -> Option<Vec<PathBuf>> { None }
     pub fn search_ranked(_query: &str, _under: &Path, _include_hidden: bool, _max: usize, _rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> { None }
     pub fn release_drive(_letter: char) -> usize { 0 }
+    pub fn search_ranked_entries(
+        _pattern: &str,
+        _under: &Path,
+        _include_hidden: bool,
+        _dirs_only: bool,
+        _max: usize,
+        _rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+    ) -> Option<Vec<(i32, PathBuf, bool)>> {
+        None
+    }
+    pub fn entries_so_far() -> Vec<(PathBuf, usize)> { Vec::new() }
 }
 
 pub mod inputlang {
@@ -719,6 +803,15 @@ pub mod network {
     use std::path::{Path, PathBuf};
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum LinkType { Wifi, Ethernet, Other }
+    /// Where a folder the network refused can be signed in to: a drive letter or a share.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum SignInPlace {
+        Drive(char),
+        Share(String),
+    }
+    pub fn sign_in_place(_path: &Path) -> Option<SignInPlace> { None }
+    pub fn sign_in_wanted(_path: &Path, _text: &str) -> bool { false }
+    pub fn sign_in(_place: &SignInPlace) -> bool { false }
     #[derive(Debug, Clone)]
     pub struct Share {
         pub name: String,
@@ -803,6 +896,17 @@ pub mod preview_host {
     use std::path::Path;
     #[derive(Debug, Clone, Copy, Default)]
     pub struct Colors { pub background: u32, pub text: u32 }
+    /// Same fields as the Windows `RECT`: a box in screen pixels, `left`/`top` inclusive, `right`/`bottom` exclusive.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct RECT {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+    pub fn set_holes(_holes: Vec<RECT>) {}
+    pub fn host_exists() -> bool { false }
+    pub fn media_set_sound(_volume: f32, _muted: bool) {}
     #[derive(Debug, Clone, Copy, PartialEq, Default)]
     pub struct MediaState {
         pub playing: bool,
@@ -845,6 +949,7 @@ pub mod propcols {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     use rf_core::propcols::{PropCell, PropKind};
+    pub const COMMENT: &str = "System.Comment";
 
     #[derive(Debug, Clone)]
     pub struct PropInfo {
@@ -1095,6 +1200,8 @@ pub mod share {
 pub mod shell_switch {
     use std::path::{Path, PathBuf};
     pub fn is_on(_guard: &Path) -> bool { false }
+    pub fn has_shell_app_runtime() -> bool { false }
+    pub fn undo_for_uninstall() -> bool { false }
     pub fn set(_guard: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
     pub fn guard_next_to(_exe: &Path) -> Option<PathBuf> { None }
 }
@@ -1252,6 +1359,7 @@ pub mod syncroots {
     }
     pub fn list() -> Vec<SyncRoot> { Vec::new() }
     pub fn pinned_folders() -> Vec<SyncRoot> { Vec::new() }
+    pub fn without_root_items(pinned: Vec<SyncRoot>, _roots: &[SyncRoot]) -> Vec<SyncRoot> { pinned }
 }
 
 pub mod sysparams {
@@ -1261,7 +1369,10 @@ pub mod sysparams {
 }
 
 pub mod sysstatus {}
-pub mod taskbar_autohide {}
+pub mod taskbar_autohide {
+    use std::path::Path;
+    pub fn release(_dir: &Path) {}
+}
 pub mod taskbar_hide {}
 
 pub mod taskbar_progress {
@@ -1270,7 +1381,10 @@ pub mod taskbar_progress {
     pub fn set(_hwnd: isize, _state: State) {}
 }
 
-pub mod tasklist {}
+pub mod tasklist {
+    use std::path::Path;
+    pub fn processes_with_task_windows(_exe: &Path) -> Vec<u32> { Vec::new() }
+}
 pub mod toasts {}
 
 pub mod tray {
@@ -1476,6 +1590,18 @@ pub mod convert {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use rf_convert::{Frame, Picture, PictureFormat, PictureOptions};
+    /// Converts `sources` with the caller's `convert`; Linux has no picture converter yet, so every file fails with a reason.
+    pub fn pictures_with(
+        sources: &[PathBuf],
+        _cancel: &AtomicBool,
+        _progress: &(dyn Fn(u32, u32, &str) + Sync),
+        _convert: &(dyn Fn(&Path) -> anyhow::Result<PathBuf> + Sync + std::panic::RefUnwindSafe),
+    ) -> Vec<Outcome> {
+        sources
+            .iter()
+            .map(|s| Outcome { source: s.clone(), result: Err(anyhow::anyhow!("picture conversion is Windows only for now")) })
+            .collect()
+    }
 
     pub struct Outcome {
         pub source: PathBuf,
@@ -1762,6 +1888,16 @@ pub mod convert_video {
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
+    /// What the work tells its caller.
+    pub trait Reporter {
+        /// How far the work is (0 to 1). `false` asks the work to stop.
+        fn progress(&mut self, done: f64) -> bool;
+        /// Something that did not stop the work but the user should know.
+        fn note(&mut self, _what: &str) {}
+    }
+    pub fn run(_job: &rf_convert::video::VideoJob, _rep: &mut dyn Reporter) -> anyhow::Result<()> {
+        anyhow::bail!("video conversion is Windows only for now")
+    }
 }
 
 pub mod thumb_disk {

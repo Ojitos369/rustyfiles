@@ -935,6 +935,8 @@ pub mod drives {
     pub fn is_removable(path: &Path) -> bool { volume_of(path).is_some_and(|v| v.removable) }
     pub fn slow_to_read(path: &Path) -> bool { volume_of(path).is_some_and(|v| v.network || v.rotational) }
     pub fn drive_mask() -> u32 { crate::devices::mask() }
+    pub fn space_of(root: &Path) -> Option<(u64, u64)> { crate::devices::free_and_total(root) }
+    pub fn label_and_fs_of(_root: &Path) -> Option<(String, String)> { None }
     pub fn seek_penalty(path: &Path) -> Option<bool> { volume_of(path).filter(|v| !v.network).map(|v| v.rotational) }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1398,6 +1400,9 @@ pub mod fileinfo {
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
     pub fn share_of(_dir: &Path) -> Option<String> { None }
+    /// Windows keeps a file's access time when it is read; Linux has nothing to put back, so this only runs `read`.
+    pub fn keeping_access_time<T>(_path: &Path, read: impl FnOnce() -> T) -> T { read() }
+    pub fn info_for_totals(path: &Path) -> std::io::Result<Info> { info(path) }
 }
 
 pub mod fileops {
@@ -1492,6 +1497,35 @@ pub mod fileops {
     }
 
     pub fn set_dialog_owner(_hwnd: isize) {}
+    /// A delete or a move skipped the items another program holds open; the rest was done (rf-app's "in use" card).
+    #[derive(Debug, Clone)]
+    pub struct HeldSkipped {
+        pub held: Held,
+        pub left: Vec<PathBuf>,
+    }
+
+    impl std::fmt::Display for HeldSkipped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let verb = if self.held == Held::Delete { "deleted" } else { "moved" };
+            write!(f, "{} item(s) skipped because another program has them open; the rest was {verb}", self.left.len())
+        }
+    }
+
+    impl std::error::Error for HeldSkipped {}
+
+    /// A folder was asked to go into itself or into one of its own subfolders; refused before anything is touched.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct IntoOwnFolder {
+        pub folder: PathBuf,
+    }
+
+    impl std::fmt::Display for IntoOwnFolder {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "The destination folder is a subfolder of the source folder ({}). Nothing was changed.", self.folder.display())
+        }
+    }
+
+    impl std::error::Error for IntoOwnFolder {}
     pub fn shell_copy(_sources: &[PathBuf], _dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
         anyhow::bail!("not implemented on Linux yet")
     }
@@ -2695,6 +2729,7 @@ pub mod look {
         pub fn selected_path(_kind: TargetKind, _hwnd: isize) -> Option<PathBuf> { None }
         pub fn explorer_place(_hwnd: isize) -> Option<crate::explorer_catch::Caught> { None }
         pub fn explorer_place_now(_hwnd: isize) -> ExplorerPlace { ExplorerPlace::None }
+        pub fn open_explorer_folders() -> Vec<PathBuf> { Vec::new() }
     }
 
     pub mod hook {
@@ -3086,6 +3121,18 @@ pub mod recycle {
     pub fn delete_by_keys(_keys: &[String]) -> anyhow::Result<()> { Ok(()) }
     pub fn empty(_confirm: bool) -> anyhow::Result<()> { Ok(()) }
     pub fn info() -> anyhow::Result<(u64, u64)> { Ok((0, 0)) }
+    /// Read-error counts of a [`load_records`] pass.
+    #[derive(Debug, Default)]
+    pub struct Listing {
+        pub skipped: usize,
+        pub errors: usize,
+    }
+    pub fn items_by_keys(_keys: &[String]) -> anyhow::Result<Vec<RecycleItem>> { Ok(Vec::new()) }
+    pub fn load_records(_batch: usize, _cancel: &dyn Fn() -> bool, _on_batch: &mut dyn FnMut(Vec<RecycleItem>)) -> anyhow::Result<Listing> {
+        Ok(Listing::default())
+    }
+    pub fn is_full() -> Option<bool> { None }
+    pub fn latest_item() -> anyhow::Result<Option<RecycleItem>> { Ok(None) }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _keys: &[String]) -> anyhow::Result<crate::dnd::DropEffect> {
         Ok(crate::dnd::DropEffect(0))
     }
@@ -3489,6 +3536,8 @@ pub mod shell {
         anyhow::bail!("open_terminal_admin not implemented on Linux yet")
     }
     pub fn resolve_shell_path(_s: &str) -> Option<PathBuf> { None }
+    pub fn is_inalterm(_program: &str) -> bool { false }
+    pub fn is_inalterm_selected() -> bool { false }
 
     #[cfg(test)]
     mod tests {
@@ -3603,6 +3652,7 @@ pub mod single_instance {
         });
     }
     pub fn runs_elevated_elsewhere(_app: &str) -> bool { false }
+    pub fn wait_for_process(_pid: u32) -> bool { false }
     pub fn elevated_copy_runs() -> bool { false }
     pub fn notice(_title: &str, _text: &str) {}
 
@@ -3632,6 +3682,8 @@ pub mod sta {
     pub fn run(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn run_drag(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn run_preview(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
+    pub fn run_clipboard(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
+    pub fn run_menu(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn call<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(f()); });
@@ -3660,6 +3712,7 @@ pub mod thumbs {
     pub fn folder_has_own_icon(_attrs: u32) -> bool { false }
     pub fn has_unique_icon(_ext: &str) -> bool { false }
     pub fn picture_only(path: &Path, size: u32) -> Option<Bgra> { crate::thumbnails::thumbnail(path, size) }
+    pub fn set_video_thumbnail(_f: fn(&Path, u32) -> Option<Bgra>) {}
     pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         // (a file type's icon is the app's own on Linux, from its icon set: only a file's own picture is made here)
         if kind == Kind::Icon {
@@ -3992,4 +4045,9 @@ pub mod window {
     pub fn set_cloaked(_hwnd: isize, _cloaked: bool) {}
     pub fn set_click_through(_hwnd: isize) {}
     pub fn rect_of(_hwnd: isize) -> Option<[i32; 4]> { None }
+    pub fn look_active(_hwnd: isize) {}
+    pub fn reveal_workspace(_hwnd: isize) {}
+    pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
+    pub fn raise_no_activate(_hwnd: isize) {}
+    pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
 }
