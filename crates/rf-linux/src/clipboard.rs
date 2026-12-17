@@ -477,11 +477,15 @@ struct Worker {
 
 impl Worker {
     fn run(events: Sender<Msg>, rx: Receiver<Msg>) {
+        let events_for_wl = events.clone();
         let x = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             None
         } else {
             X::connect(events).map_err(|e| log::warn!("clipboard: no X11 ({e:#}), the clipboard stays inside the program")).ok()
         };
+        if x.is_none() {
+            wl::watch(events_for_wl);
+        }
         let mut w = Worker { rx, later: Vec::new(), x, ours: None, stale: true };
         loop {
             if w.stale {
@@ -610,6 +614,11 @@ impl Worker {
 
     fn get_files(&mut self) -> Option<(Vec<PathBuf>, Transfer)> {
         if self.x.is_none() {
+            // (through gpui's clipboard our own content is ours until another program copies: reading it back through
+            // the pipe would wait on the UI thread, which may be the one waiting here)
+            if self.ours.is_some() && wl::bridged() {
+                return self.ours_files();
+            }
             return self.get_files_no_x(wl::formats(), wl::read);
         }
         if self.ours.is_some() {
@@ -641,6 +650,9 @@ impl Worker {
             _ => ContentSource::Formats(Vec::new()),
         };
         if self.x.is_none() {
+            if self.ours.is_some() && wl::bridged() {
+                return ours_png(self);
+            }
             return match wl::formats() {
                 Some(f) => ContentSource::Formats(f),
                 None => ours_png(self),
@@ -855,17 +867,98 @@ impl X {
     }
 }
 
-/// Wayland, or no X server: the clipboard lives in this process (copy and paste inside the program work), and `wl-copy`
-/// / `wl-paste` (wl-clipboard), when installed, carry it to and from other programs.
-///
-/// ponytail: no watching other programs' copies here, so `sequence` only moves with our own changes (a cut stays drawn
-/// faded after another program copies) and `has_files`/`can_paste` only know our content; Paste still asks wl-paste.
-/// `wl-copy` offers one type per call, so a copy goes out as `text/uri-list` and a cut as GNOME's list. Never tried on a
-/// Wayland session; a native wl_data_device client is the upgrade.
+/// Wayland, or no X server. When gpui runs on Wayland, its own `wl_data_device` carries the clipboard
+/// (`gpui_linux::wayland_bridge`): we offer every type we offer on X11, read another program's content through the
+/// offer's pipe, and hear of every change (the compositor tells the focused window, so a copy made in another program
+/// shows when rustyfiles gets the focus back). Otherwise (gpui on XWayland, a compositor without a data device) the
+/// clipboard lives in this process and `wl-copy` / `wl-paste` (wl-clipboard), when installed, carry it to and from
+/// other programs; then `sequence` only moves with our own changes and `wl-copy` offers one type per call (a copy goes
+/// out as `text/uri-list`, a cut as GNOME's list).
 mod wl {
     use super::*;
+    use gpui_linux::wayland_bridge as bridge;
     use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::process::{Command, ExitStatus, Stdio};
+
+    /// Whether gpui's own Wayland clipboard is in use.
+    pub(super) fn bridged() -> bool {
+        bridge::selection_mime_types().is_some()
+    }
+
+    /// The type that marks a clipboard as ours (another instance of the program has another number).
+    pub(super) fn marker() -> &'static str {
+        static MARKER: OnceLock<String> = OnceLock::new();
+        MARKER.get_or_init(|| format!("application/x-rustyfiles-owner-{}", std::process::id()))
+    }
+
+    /// The types we know among `offered`, in our order.
+    pub(super) fn known(offered: &[String]) -> Vec<&'static str> {
+        [GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE, STRING, PNG, JPEG, WEBP, BMP]
+            .into_iter()
+            .filter(|f| offered.iter().any(|o| o == f))
+            .collect()
+    }
+
+    /// Every type of `ours` with its bytes, and the marker.
+    pub(super) fn offers(ours: &Ours) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> =
+            ours.formats().into_iter().filter_map(|f| Some((f.to_string(), ours.data(f)?))).collect();
+        out.push((marker().to_string(), Vec::new()));
+        out
+    }
+
+    /// Hears of every change of the clipboard (on gpui's thread: only atomics and a message to the clipboard thread).
+    pub(super) fn watch(events: Sender<Msg>) {
+        let events = std::sync::Mutex::new(events);
+        bridge::on_selection_change(move |types| {
+            if types.iter().any(|t| t == marker()) {
+                return;
+            }
+            publish(&known(types));
+            bump();
+            if let Ok(tx) = events.lock() {
+                let _ = tx.send(Msg::Job(Job::new(Instant::now() + LIMIT, |w| w.ours = None)));
+            }
+        });
+    }
+
+    /// Reads a pipe to its end, at most `max_bytes`, giving up after `timeout` (an owner that never writes or never closes).
+    pub(super) fn read_pipe(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>, ReadErr> {
+        let deadline = Instant::now() + timeout;
+        let mut file = std::fs::File::from(fd);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ReadErr::TimedOut);
+            }
+            let mut pfd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ms = left.as_millis().min(i32::MAX as u128) as i32;
+            match unsafe { libc::poll(&mut pfd, 1, ms.max(1)) } {
+                0 => return Err(ReadErr::TimedOut),
+                n if n < 0 => {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Ok(out);
+                }
+                _ => {}
+            }
+            match file.read(&mut buf) {
+                Ok(0) => return Ok(out),
+                Ok(n) => {
+                    if out.len().saturating_add(n) > max_bytes {
+                        return Err(ReadErr::TooLarge(max_bytes));
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(out),
+            }
+        }
+    }
 
     fn read_capped<R: Read>(mut r: R, max_bytes: usize) -> Result<Vec<u8>, ReadErr> {
         let mut out = Vec::new();
@@ -968,6 +1061,9 @@ mod wl {
     }
 
     pub(super) fn set(ours: &Ours) {
+        if bridge::available() && bridge::set_selection(offers(ours), LIMIT / 2) {
+            return;
+        }
         if !crate::on_path("wl-copy") {
             return;
         }
@@ -982,6 +1078,9 @@ mod wl {
     }
 
     pub(super) fn clear() {
+        if bridge::available() && bridge::set_selection(Vec::new(), LIMIT / 2) {
+            return;
+        }
         if crate::on_path("wl-copy") {
             copy(&["--clear"], &[]);
         }
@@ -991,6 +1090,9 @@ mod wl {
     /// - `Some(vec)` when the Wayland clipboard answered (including `Some(vec![])` when the clipboard is empty),
     /// - `None` when `wl-paste` is missing or cannot reach a compositor (fall back to in-memory `self.ours`).
     pub(super) fn formats() -> Option<Vec<&'static str>> {
+        if let Some(types) = bridge::selection_mime_types() {
+            return Some(known(&types));
+        }
         if !crate::on_path("wl-paste") {
             return None;
         }
@@ -1023,6 +1125,12 @@ mod wl {
     }
 
     pub(super) fn read_checked(format: &str) -> Result<Option<Vec<u8>>, ReadErr> {
+        if bridge::selection_mime_types().is_some() {
+            return match bridge::receive_selection(format) {
+                Some(fd) => read_pipe(fd, WL_TIMEOUT, MAX_CLIPBOARD_BYTES).map(Some),
+                None => Ok(None),
+            };
+        }
         run(Command::new("wl-paste").args(["--no-newline", "--type", format]))
     }
 }
@@ -1570,5 +1678,56 @@ mod tests {
         assert!(until(|| sequence() != seq));
         assert!(until(|| !has_files() && can_paste()));
         assert!(matches!(get_content(0).unwrap(), Some(Content::Text(ref t)) if t == "texto plano xclip"));
+    }
+
+    #[test]
+    fn wayland_offers_carry_every_type_and_our_marker() {
+        let files = odd_paths();
+        let ours = Ours::Files(files.clone(), Transfer::Move);
+        let offers = wl::offers(&ours);
+        let types: Vec<String> = offers.iter().map(|(t, _)| t.clone()).collect();
+        assert_eq!(&types[..types.len() - 1], &ours.formats().iter().map(|f| f.to_string()).collect::<Vec<_>>()[..]);
+        assert_eq!(types.last().unwrap(), wl::marker());
+        assert!(wl::marker().ends_with(&std::process::id().to_string()));
+        // what a reader of those types gets back is our files and the cut
+        let known = wl::known(&types);
+        assert!(!known.contains(&wl::marker()));
+        let data = |f: &str| offers.iter().find(|(t, _)| t == f).map(|(_, d)| d.clone());
+        assert_eq!(pick_files(&known, data), Some((files, Transfer::Move)));
+    }
+
+    #[test]
+    fn wayland_known_types_keep_our_order_and_drop_the_rest() {
+        let offered: Vec<String> =
+            ["image/png", "pid/123", "text/uri-list", "SAVE_TARGETS", "text/plain;charset=utf-8"].map(String::from).to_vec();
+        assert_eq!(wl::known(&offered), vec![URI_LIST, TEXT_PLAIN, PNG]);
+        assert!(wl::known(&[]).is_empty());
+    }
+
+    #[test]
+    fn wayland_pipe_reads_whole_with_a_cap_and_a_deadline() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        let (r, mut w) = std::io::pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            w.write_all(&vec![7u8; 200_000]).unwrap();
+        });
+        let got = wl::read_pipe(OwnedFd::from(r), Duration::from_secs(5), MAX_CLIPBOARD_BYTES).ok().unwrap();
+        writer.join().unwrap();
+        assert_eq!(got.len(), 200_000);
+
+        let (r, mut w) = std::io::pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _ = w.write_all(&vec![7u8; 100_000]);
+        });
+        assert!(matches!(wl::read_pipe(OwnedFd::from(r), Duration::from_secs(5), 1000), Err(ReadErr::TooLarge(1000))));
+        writer.join().unwrap();
+
+        // an owner that never writes nor closes
+        let (r, w) = std::io::pipe().unwrap();
+        let t = Instant::now();
+        assert!(matches!(wl::read_pipe(OwnedFd::from(r), Duration::from_millis(150), 1000), Err(ReadErr::TimedOut)));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        drop(w);
     }
 }
