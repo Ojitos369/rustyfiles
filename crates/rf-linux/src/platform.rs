@@ -279,7 +279,7 @@ pub mod apps {
     pub fn launch_directly_for_probe(_app: &App) -> anyhow::Result<()> { anyhow::bail!("not implemented on Linux yet") }
 
     /// The folders applications' `.desktop` entries are read from: the user's first, then the system's (XDG Base Directory).
-    fn data_dirs() -> Vec<PathBuf> {
+    pub(crate) fn data_dirs() -> Vec<PathBuf> {
         let mut v = Vec::new();
         if let Some(d) = dirs::data_dir() {
             v.push(d);
@@ -291,12 +291,13 @@ pub mod apps {
 
     /// One application's `[Desktop Entry]`, as much of it as the app list and starting it need.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    struct Entry {
+    pub(crate) struct Entry {
         /// The `.desktop` file's name ("firefox.desktop"): the id the list gives and the app gives back.
-        id: String,
-        name: String,
-        exec: String,
-        icon: String,
+        pub(crate) id: String,
+        pub(crate) name: String,
+        pub(crate) exec: String,
+        pub(crate) icon: String,
+        pub(crate) mime_types: Vec<String>,
     }
 
     /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
@@ -305,6 +306,7 @@ pub mod apps {
         let mut section = false;
         let (mut name, mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new(), String::new());
         let (mut try_exec, mut hidden, mut no_display) = (None, false, false);
+        let mut mime_types = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('[') {
@@ -322,6 +324,14 @@ pub mod apps {
                 "Icon" => icon = v.to_string(),
                 "TryExec" => try_exec = Some(v.to_string()),
                 "Type" => kind = v.to_string(),
+                "MimeType" => {
+                    mime_types = v
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                }
                 "NoDisplay" => no_display = v.eq_ignore_ascii_case("true"),
                 "Hidden" => hidden = v.eq_ignore_ascii_case("true"),
                 _ => {}
@@ -336,12 +346,12 @@ pub mod apps {
                 return None;
             }
         }
-        Some(Entry { id: id.to_string(), name, exec, icon })
+        Some(Entry { id: id.to_string(), name, exec, icon, mime_types })
     }
 
     /// The applications of these data folders, each `.desktop` id once (the first folder keeps one it shares with a later
     /// folder, as the XDG spec says), sorted by name.
-    fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
+    pub(crate) fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
         let mut by_id: std::collections::BTreeMap<String, Entry> = std::collections::BTreeMap::new();
         for d in dirs {
             let Ok(rd) = std::fs::read_dir(d.join("applications")) else { continue };
@@ -373,45 +383,7 @@ pub mod apps {
     /// An `Exec=` line as a program and its arguments, with the field codes the spec gives: `%f %F %u %U` are the file (none
     /// here: the app list starts a program, not a file), `%i` the icon, `%c` the name, `%k` the desktop file, `%%` a percent.
     fn exec_argv(exec: &str, icon: &str, name: &str, desktop_file: &str) -> Option<Vec<String>> {
-        let mut out = Vec::new();
-        for w in crate::thumbnails::split_args(exec) {
-            // A field code may stand inside an argument ("--title=%c"), so each argument is rebuilt with its
-            // codes expanded, and one left empty is dropped (issue 1362, the Desktop Entry spec).
-            let mut word = String::new();
-            let mut chars = w.chars();
-            while let Some(c) = chars.next() {
-                if c != '%' {
-                    word.push(c);
-                    continue;
-                }
-                match chars.next() {
-                    // no file: the app list starts a program, not a file
-                    Some('f' | 'F' | 'u' | 'U') => {}
-                    // %i stands for two arguments, so it is only expanded where it is the whole one
-                    Some('i') if w == "%i" => {
-                        if !icon.is_empty() {
-                            out.push("--icon".into());
-                            out.push(icon.into());
-                        }
-                    }
-                    Some('c') => word.push_str(name),
-                    Some('k') => word.push_str(desktop_file),
-                    Some('%') => word.push('%'),
-                    // deprecated by the spec: removed
-                    Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
-                    // an unknown code stays as it was typed
-                    Some(other) => {
-                        word.push('%');
-                        word.push(other);
-                    }
-                    None => word.push('%'),
-                }
-            }
-            if !word.is_empty() {
-                out.push(word);
-            }
-        }
-        (!out.is_empty()).then_some(out)
+        crate::open::exec_argv_with_files(exec, icon, name, desktop_file, &[])
     }
 
     /// Starts `argv` and leaves it running on its own: without a terminal, and reaped on a thread of its own so it is no
@@ -1367,7 +1339,7 @@ pub mod fileinfo {
         })
     }
     pub fn size_on_disk(_path: &Path) -> Option<u64> { None }
-    pub fn opens_with(_path: &Path) -> Option<String> { None }
+    pub fn opens_with(path: &Path) -> Option<String> { crate::open::opens_with(path) }
     pub fn type_name(_path: &Path) -> Option<String> { None }
     pub fn zone_blocked(_path: &Path) -> bool { false }
     pub fn streams(_path: &Path) -> Vec<(String, u64)> { Vec::new() }
@@ -2834,26 +2806,43 @@ pub mod openrules {
     pub fn set(rules: Vec<OpenRule>) { *store().write() = Arc::new(rules); }
     pub fn set_open_alone(_on: bool) {}
     pub fn rules() -> Arc<Vec<OpenRule>> { store().read().clone() }
-    pub fn programs_for(_path: &Path) -> Vec<String> { Vec::new() }
+    pub fn programs_for(path: &Path) -> Vec<String> {
+        match rf_core::openrules::ext_of(path) {
+            Some(ext) => rf_core::openrules::programs_for(&rules(), &ext).to_vec(),
+            None => Vec::new(),
+        }
+    }
     pub fn open_many(files: Vec<std::path::PathBuf>, _sort: rf_core::SortSpec) {
         for f in files {
-            let _ = open(&f);
+            if let Err(e) = open(&f) {
+                log::warn!("open {f:?}: {e:#}");
+            }
         }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Opened { Default, With(String) }
 
-    pub fn default_for(_path: &Path, _rules: &[OpenRule], _is_dir: impl Fn(&Path) -> bool) -> Option<String> { None }
+    pub fn default_for(path: &Path, rules: &[OpenRule], is_dir: impl Fn(&Path) -> bool) -> Option<String> {
+        let ext = rf_core::openrules::ext_of(path)?;
+        let program = rf_core::openrules::default_program(rules, &ext)?;
+        (!is_dir(path)).then(|| program.to_string())
+    }
     pub fn open(path: &Path) -> anyhow::Result<Opened> {
+        open_in_order(path, rf_core::sort::SortKey::Name, true)
+    }
+    pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
+        if let Some(program) = default_for(path, &rules(), |p| p.is_dir()) {
+            match open_in(&program, path) {
+                Ok(()) => return Ok(Opened::With(program)),
+                Err(e) => log::warn!("open rules: {program:?} could not be started for {path:?}: {e:#}"),
+            }
+        }
         crate::shell::open(path)?;
         Ok(Opened::Default)
     }
-    pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
-        open(path)
-    }
-    pub fn open_in(_program: &str, _file: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_in not implemented on Linux yet")
+    pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
+        crate::open::open_in(program, file)
     }
 }
 
@@ -3457,14 +3446,14 @@ pub mod shell {
     pub fn records_recent(_path: &Path) -> bool { false }
     pub fn set_terminal(_program: &str, _profile: &str) {}
     pub fn is_windows_terminal(_program: &str) -> bool { false }
-    pub fn open(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open not implemented on Linux yet") }
-    pub fn open_with(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open_with not implemented on Linux yet") }
-    pub fn open_with_dialog(_owner: isize, _path: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_with_dialog not implemented on Linux yet")
+    pub fn open(path: &Path) -> anyhow::Result<()> { crate::open::open(path) }
+    pub fn open_with(path: &Path) -> anyhow::Result<()> { crate::open::open_with(path) }
+    pub fn open_with_dialog(owner: isize, path: &Path) -> anyhow::Result<()> {
+        crate::open::open_with_dialog(owner, path)
     }
     pub fn properties(_path: &Path) -> anyhow::Result<()> { Ok(()) }
-    pub fn run_program(_program: &Path, _args: &str, _dir: Option<&Path>) -> anyhow::Result<()> {
-        anyhow::bail!("run_program not implemented on Linux yet")
+    pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Result<()> {
+        crate::open::run_program(program, args, dir)
     }
     /// The terminal programs tried when `$TERMINAL` names none, in the order they are preferred: the desktop's own first,
     /// then the common ones.

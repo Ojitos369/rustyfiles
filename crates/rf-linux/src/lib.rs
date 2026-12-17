@@ -14,6 +14,7 @@ pub mod collate;
 mod devices;
 mod inotify;
 pub mod lockers;
+pub mod open;
 pub mod platform;
 mod stubs;
 mod thumbnails;

@@ -2018,10 +2018,10 @@ pub mod openwith {
         pub icon: Option<crate::ctxmenu::ShellIcon>,
     }
 
-    pub fn handlers(_ext: &str) -> Vec<App> { Vec::new() }
-    pub fn ext_for_items(_items: &[PathBuf]) -> Option<String> { None }
-    pub fn invoke(_ext: &str, _name: &str, _items: &[PathBuf]) -> anyhow::Result<()> {
-        anyhow::bail!("Open with is Windows only")
+    pub fn handlers(ext: &str) -> Vec<App> { crate::open::handlers(ext) }
+    pub fn ext_for_items(items: &[PathBuf]) -> Option<String> { crate::open::ext_for_items(items) }
+    pub fn invoke(ext: &str, name: &str, items: &[PathBuf]) -> anyhow::Result<()> {
+        crate::open::invoke(ext, name, items)
     }
 }
 
