@@ -1925,14 +1925,27 @@ impl FolderView {
     /// first so the chooser is given a real file (issue 2995).
     pub fn open_with(&self, cx: &mut App) {
         if let Some(p) = self.selection_paths().into_iter().next() {
+            #[cfg(target_os = "linux")]
+            let (err_tx, err_rx) = futures::channel::oneshot::channel::<(PathBuf, String)>();
             crate::archive_view::with_real_items(cx, vec![p], move |real| {
                 if let Some(p) = real.into_iter().next() {
                     rf_win::sta::run(move |_| {
-                        let _ = rf_win::shell::open_with(&p);
+                        if let Err(e) = rf_win::shell::open_with(&p) {
+                            log::warn!("open with {p:?}: {e:#}");
+                            #[cfg(target_os = "linux")]
+                            let _ = err_tx.send((p, format!("{e:#}")));
+                        }
                     });
                 }
                 Ok(())
             });
+            #[cfg(target_os = "linux")]
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                if let Ok((p, why)) = err_rx.await {
+                    crate::folder_view::show_open_error_async(&p, why, cx);
+                }
+            })
+            .detach();
         }
     }
 }

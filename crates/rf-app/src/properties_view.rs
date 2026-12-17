@@ -1098,18 +1098,33 @@ impl PropsView {
         let Some(p) = self.single().map(Path::to_path_buf) else { return };
         let owner = Self::hwnd(window);
         let (tx, rx) = futures::channel::oneshot::channel();
+        #[cfg(target_os = "linux")]
+        let p_err = p.clone();
         rf_win::sta::run(move |_| {
-            let _ = rf_win::shell::open_with_dialog(crate::win_ext::hwnd(owner as isize), &p);
-            let _ = tx.send(rf_win::fileinfo::opens_with(&p));
+            let res = rf_win::shell::open_with_dialog(crate::win_ext::hwnd(owner as isize), &p);
+            #[cfg(target_os = "linux")]
+            let err = res.err().map(|e| format!("{e:#}"));
+            #[cfg(not(target_os = "linux"))]
+            let err: Option<String> = {
+                let _ = res;
+                None
+            };
+            let _ = tx.send((err, rf_win::fileinfo::opens_with(&p)));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(app) = rx.await {
+            if let Ok((err, app)) = rx.await {
                 let _ = this.update(cx, |v, cx| {
                     if let Some(Ok(i)) = &mut v.info {
                         i.opens_with = app;
                     }
                     cx.notify();
                 });
+                #[cfg(target_os = "linux")]
+                if let Some(why) = err {
+                    crate::folder_view::show_open_error_async(&p_err, why, cx);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = err;
             }
         })
         .detach();

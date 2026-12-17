@@ -12243,6 +12243,49 @@ pub(crate) fn open_in_background(path: PathBuf, cx: &mut App) {
     open_in_background_sorted(path, SortKey::Name, true, cx)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn show_open_error_async(path: &Path, why: String, cx: &mut gpui::AsyncApp) {
+    let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let title = if label.is_empty() {
+        t!("Program başlatılamadı").to_string()
+    } else {
+        format!("{}: {label}", t!("Program başlatılamadı"))
+    };
+    let detail = format!("{}\n{why}", path.display());
+    let _ = cx.update(|cx| {
+        if let Some(w) = cx.active_window() {
+            let _ = w.update(cx, |_, window, cx| {
+                crate::prompt::show(
+                    title,
+                    Some(detail),
+                    None,
+                    vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                    window,
+                    cx,
+                );
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_open_error_handler(cx: &mut App) {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<(PathBuf, String)>();
+        rf_win::open::set_open_error_handler(move |path, why| {
+            let _ = tx.unbounded_send((path, why));
+        });
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            use futures::StreamExt;
+            while let Some((path, why)) = rx.next().await {
+                show_open_error_async(&path, why, cx);
+            }
+        })
+        .detach();
+    });
+}
+
 /// [`open_in_background`] for a file of a list sorted this way: an app that walks the file's folder (Photos) walks it in this order.
 pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: bool, cx: &mut App) {
     if rf_win::sftp::is_sftp(&path) {
@@ -12256,6 +12299,10 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
         crate::archive_view::open_items(cx, vec![path]);
         return;
     }
+    #[cfg(target_os = "linux")]
+    ensure_open_error_handler(cx);
+    #[cfg(target_os = "linux")]
+    let (err_tx, err_rx) = futures::channel::oneshot::channel::<(PathBuf, String)>();
     std::thread::spawn(move || {
         // FTP: download to a temp copy, then open that
         let own = !rf_win::ftp::is_ftp(&path);
@@ -12277,9 +12324,20 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
             // (the user's own file, not a copy fetched to be shown: it is one of the recent files now)
             Ok(_) if own && path.is_file() => rf_win::shell::note_recent(&path),
             Ok(_) => {}
-            Err(e) => log::warn!("open {path:?}: {e}"),
+            Err(e) => {
+                log::warn!("open {path:?}: {e}");
+                #[cfg(target_os = "linux")]
+                let _ = err_tx.send((path, format!("{e:#}")));
+            }
         }
     });
+    #[cfg(target_os = "linux")]
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        if let Ok((p, why)) = err_rx.await {
+            show_open_error_async(&p, why, cx);
+        }
+    })
+    .detach();
 }
 
 impl Render for FolderView {

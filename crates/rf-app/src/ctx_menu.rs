@@ -2689,15 +2689,39 @@ fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: V
                 let picture = app.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or_else(|| icon(L::AppWindow));
                 rows.push(Item::action(app.name.clone(), picture, move |_, cx| {
                     let (ext, name, items) = (ext.clone(), name.clone(), items.clone());
+                    #[cfg(target_os = "linux")]
+                    let (err_tx, err_rx) = futures::channel::oneshot::channel::<(String, String)>();
                     // an item inside an archive is extracted first (issue 2995)
                     crate::archive_view::with_real_items(cx, items, move |real| {
                         rf_win::sta::run(move |_| {
                             if let Err(e) = rf_win::openwith::invoke(&ext, &name, &real) {
                                 log::warn!("open with {name:?}: {e:#}");
+                                #[cfg(target_os = "linux")]
+                                let _ = err_tx.send((name, format!("{e:#}")));
                             }
                         });
                         Ok(())
                     });
+                    #[cfg(target_os = "linux")]
+                    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                        if let Ok((app_name, why)) = err_rx.await {
+                            let _ = cx.update(|cx| {
+                                if let Some(w) = cx.active_window() {
+                                    let _ = w.update(cx, |_, window, cx| {
+                                        crate::prompt::show(
+                                            format!("{}: {app_name}", t!("Program başlatılamadı")),
+                                            Some(why),
+                                            None,
+                                            vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                    })
+                    .detach();
                 }));
             }
         }

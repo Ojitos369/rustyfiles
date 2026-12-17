@@ -495,13 +495,35 @@ impl Workspace {
                 }
             }
             Some(path) => {
+                #[cfg(target_os = "linux")]
+                crate::folder_view::ensure_open_error_handler(cx);
                 if let Err(e) = rf_win::shell::open(&path) {
                     log::warn!("bookmark: {e:#}");
+                    #[cfg(target_os = "linux")]
+                    crate::prompt::show(
+                        t!("Program başlatılamadı"),
+                        Some(format!("{}\n{e:#}", path.display())),
+                        None,
+                        vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                        window,
+                        cx,
+                    );
                 }
             }
             None => {
+                #[cfg(target_os = "linux")]
+                crate::folder_view::ensure_open_error_handler(cx);
                 if let Err(e) = rf_win::shell::open(Path::new(target)) {
                     log::warn!("bookmark: {e:#}");
+                    #[cfg(target_os = "linux")]
+                    crate::prompt::show(
+                        t!("Program başlatılamadı"),
+                        Some(format!("{target}\n{e:#}")),
+                        None,
+                        vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                        window,
+                        cx,
+                    );
                 }
             }
         }
