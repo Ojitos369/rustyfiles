@@ -1688,7 +1688,9 @@ pub mod convert {
             let bytes = rf_convert::encode_animation(&frames, format, options)?;
             return Ok(rf_convert::write_new(dir, &name, &bytes)?);
         }
-        let decoded = image::ImageReader::open(source)?.with_guessed_format()?.decode()?;
+        let mut reader = image::ImageReader::open(source)?.with_guessed_format()?;
+        reader.limits(crate::thumbnails::limits());
+        let decoded = reader.decode()?;
         let rgba = decoded.to_rgba8();
         let bytes = rf_convert::encode_picture_with(
             Picture { width: rgba.width(), height: rgba.height(), rgba: rgba.as_raw() },

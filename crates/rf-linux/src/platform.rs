@@ -3085,6 +3085,11 @@ pub mod look {
         use crate::thumbs::Bgra;
 
         pub const MAX_WIDTH: u32 = 4096;
+        /// No page is rasterised taller than this, however tall the page (a 4096-wide strip of a poster page
+        /// would otherwise be hundreds of megabytes).
+        pub const MAX_HEIGHT: u32 = 8192;
+        /// A poppler tool that has not finished by now is killed.
+        const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
         #[derive(Debug, PartialEq, Eq)]
         pub enum PdfError { Password, Unreadable }
@@ -3096,75 +3101,150 @@ pub mod look {
         impl std::error::Error for PdfError {}
 
         /// A PDF read through poppler's `pdfinfo` and `pdftoppm` (no library is linked in); without them
-        /// `open` fails with a message that says what to install, and the viewer shows it.
+        /// `open` fails with a message that says what to install, and the viewer shows it. One `pdfinfo` per
+        /// document reads the page count and every page's size. Passwords are not supported: poppler only takes
+        /// one on the command line, where every user of the machine could read it.
         pub struct Pdf {
             path: std::path::PathBuf,
-            password: Option<String>,
-            pages: u32,
+            sizes: Vec<Option<(f32, f32)>>,
         }
 
-        fn tool(name: &str, password: Option<&str>) -> std::process::Command {
-            let mut c = std::process::Command::new(name);
-            if let Some(p) = password {
-                c.arg("-upw").arg(p);
-            }
-            c.stdin(std::process::Stdio::null());
-            c
+        fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                if let Some(mut r) = r {
+                    let _ = r.read_to_end(&mut v);
+                }
+                v
+            })
+        }
+
+        /// Runs a tool to its end, or kills it after [`TOOL_TIMEOUT`].
+        fn run(c: std::process::Command) -> anyhow::Result<std::process::Output> {
+            run_for(c, TOOL_TIMEOUT)
+        }
+
+        fn run_for(mut c: std::process::Command, limit: std::time::Duration) -> anyhow::Result<std::process::Output> {
+            let program = c.get_program().to_string_lossy().into_owned();
+            c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let mut child = c.spawn().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    anyhow::anyhow!("PDF preview needs poppler-utils (pdfinfo, pdftoppm) installed")
+                } else {
+                    anyhow::Error::from(e)
+                }
+            })?;
+            let (so, se) = (drain(child.stdout.take()), drain(child.stderr.take()));
+            let start = std::time::Instant::now();
+            let status = loop {
+                if let Some(s) = child.try_wait()? {
+                    break s;
+                }
+                if start.elapsed() > limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("{program} took too long and was stopped");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            Ok(std::process::Output { status, stdout: so.join().unwrap_or_default(), stderr: se.join().unwrap_or_default() })
         }
 
         fn parse_pages(info: &str) -> Option<u32> {
             info.lines().find_map(|l| l.strip_prefix("Pages:")).and_then(|v| v.trim().parse().ok())
         }
 
-        fn parse_page_size(info: &str) -> Option<(f32, f32)> {
-            let rest = info.lines().find(|l| l.starts_with("Page") && l.contains("size:"))?.split("size:").nth(1)?;
+        fn parse_size_after(rest: &str) -> Option<(f32, f32)> {
             let mut it = rest.split(" x ");
             let w = it.next()?.trim().parse().ok()?;
             let h = it.next()?.trim().split_whitespace().next()?.parse().ok()?;
             Some((w, h))
         }
 
+        fn parse_page_size(info: &str) -> Option<(f32, f32)> {
+            parse_size_after(info.lines().find(|l| l.starts_with("Page") && l.contains("size:"))?.split("size:").nth(1)?)
+        }
+
+        /// Every `Page   N size: W x H pts` line of a `pdfinfo -f 1 -l <last>` listing, by page.
+        fn parse_all_sizes(info: &str, pages: u32) -> Vec<Option<(f32, f32)>> {
+            let mut v = vec![None; pages as usize];
+            for l in info.lines().filter(|l| l.starts_with("Page") && l.contains("size:")) {
+                let n = l.strip_prefix("Page").and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok());
+                if let (Some(n), Some(sz)) = (n, l.split("size:").nth(1).and_then(parse_size_after)) {
+                    if (1..=v.len()).contains(&n) {
+                        v[n - 1] = Some(sz);
+                    }
+                }
+            }
+            v
+        }
+
+        /// A private scratch folder, made with `create_dir` (so an existing or planted one is an error, never
+        /// reused) and removed when dropped.
+        struct Scratch(std::path::PathBuf);
+        impl Scratch {
+            fn new() -> std::io::Result<Scratch> {
+                use std::os::unix::fs::DirBuilderExt;
+                for _ in 0..20 {
+                    let p = std::env::temp_dir().join(format!("rf-pdf-{}-{}", std::process::id(), crate::thumbnails::rand_hex()));
+                    match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+                        Ok(()) => return Ok(Scratch(p)),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(std::io::Error::other("cannot make a scratch folder"))
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         impl Pdf {
             pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
-                let out = tool("pdfinfo", password).arg(path).output().map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        anyhow::anyhow!("PDF preview needs poppler-utils (pdfinfo, pdftoppm) installed")
-                    } else {
-                        anyhow::Error::from(e)
-                    }
-                })?;
+                if password.is_some() {
+                    return Err(anyhow::Error::from(PdfError::Unreadable)
+                        .context("PDF passwords are not supported on Linux (poppler only takes them on the command line)"));
+                }
+                // absolute, so a name that starts with '-' is never read as an option
+                let path = std::fs::canonicalize(path)?;
+                let mut c = std::process::Command::new("pdfinfo");
+                c.args(["-f", "1", "-l", "100000"]).arg(&path);
+                let out = run(c)?;
                 if !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
                     if err.contains("ncorrect password") {
-                        return Err(PdfError::Password.into());
+                        return Err(anyhow::Error::from(PdfError::Password).context("this PDF requires a password"));
                     }
                     return Err(anyhow::Error::from(PdfError::Unreadable).context(err.trim().to_string()));
                 }
-                let pages = parse_pages(&String::from_utf8_lossy(&out.stdout)).ok_or(PdfError::Unreadable)?;
-                Ok(Pdf { path: path.to_path_buf(), password: password.map(str::to_owned), pages })
+                let text = String::from_utf8_lossy(&out.stdout);
+                let pages = parse_pages(&text).ok_or(PdfError::Unreadable)?;
+                Ok(Pdf { sizes: parse_all_sizes(&text, pages), path })
             }
-            pub fn page_count(&self) -> u32 { self.pages }
+            pub fn page_count(&self) -> u32 { self.sizes.len() as u32 }
             pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
-                let n = (index + 1).to_string();
-                let out = tool("pdfinfo", self.password.as_deref()).args(["-f", &n, "-l", &n]).arg(&self.path).output()?;
-                parse_page_size(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| anyhow::anyhow!("page {n} has no size"))
+                self.sizes.get(index as usize).copied().flatten().ok_or_else(|| anyhow::anyhow!("page {} has no size", index + 1))
             }
             pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
-                let width = width.clamp(1, MAX_WIDTH);
+                let mut width = width.clamp(1, MAX_WIDTH);
+                if let Ok((pw, ph)) = self.page_size(index) {
+                    let height = width as f64 * f64::from(ph) / f64::from(pw.max(1.0));
+                    if height > f64::from(MAX_HEIGHT) {
+                        width = ((f64::from(width) * f64::from(MAX_HEIGHT) / height) as u32).max(1);
+                    }
+                }
                 let n = (index + 1).to_string();
-                let dir = std::env::temp_dir().join(format!("rf-pdf-{}-{}", std::process::id(), index));
-                std::fs::create_dir_all(&dir)?;
-                let root = dir.join("page");
-                let result = (|| -> anyhow::Result<Bgra> {
-                    let out = tool("pdftoppm", self.password.as_deref())
-                        .args(["-f", &n, "-l", &n, "-png", "-singlefile", "-scale-to-x", &width.to_string(), "-scale-to-y", "-1"])
-                        .arg(&self.path).arg(&root).output()?;
-                    anyhow::ensure!(out.status.success(), "pdftoppm: {}", String::from_utf8_lossy(&out.stderr).trim());
-                    let img = image::open(root.with_extension("png"))?.into_rgba8();
-                    Ok(crate::thumbnails::to_bgra(&img))
-                })();
-                let _ = std::fs::remove_dir_all(&dir);
-                result
+                let dir = Scratch::new()?;
+                let root = dir.0.join("page");
+                let mut c = std::process::Command::new("pdftoppm");
+                c.args(["-f", &n, "-l", &n, "-png", "-singlefile", "-scale-to-x", &width.to_string(), "-scale-to-y", "-1"]).arg(&self.path).arg(&root);
+                let out = run(c)?;
+                anyhow::ensure!(out.status.success(), "pdftoppm: {}", String::from_utf8_lossy(&out.stderr).trim());
+                let img = image::open(root.with_extension("png"))?.into_rgba8();
+                Ok(crate::thumbnails::to_bgra(&img))
             }
         }
 
@@ -3177,6 +3257,35 @@ pub mod look {
                 assert_eq!(parse_pages("Title: x\nPages:           19\nEncrypted: no"), Some(19));
                 assert_eq!(parse_page_size("Page    1 size:  609.714 x 789.041 pts\nPage 1 rot: 0"), Some((609.714, 789.041)));
                 assert_eq!(parse_page_size("Page    1 size:  595 x 842 pts (A4)"), Some((595.0, 842.0)));
+            }
+
+            #[test]
+            fn parses_every_page_size_from_one_listing() {
+                let v = parse_all_sizes("Pages: 2\nPage    1 size: 595 x 842 pts (A4)\nPage    2 size: 100.5 x 200 pts\n", 2);
+                assert_eq!(v, vec![Some((595.0, 842.0)), Some((100.5, 200.0))]);
+            }
+
+            #[test]
+            fn scratch_folders_are_unique_private_and_removed_on_drop() {
+                use std::os::unix::fs::PermissionsExt;
+                let (a, b) = (Scratch::new().unwrap(), Scratch::new().unwrap());
+                assert_ne!(a.0, b.0);
+                assert_eq!(std::fs::metadata(&a.0).unwrap().permissions().mode() & 0o777, 0o700);
+                let p = a.0.clone();
+                drop(a);
+                assert!(!p.exists());
+            }
+
+            #[test]
+            fn a_tool_that_hangs_is_killed_and_a_password_is_refused() {
+                let mut c = std::process::Command::new("sleep");
+                c.arg("30");
+                let t = std::time::Instant::now();
+                let e = run_for(c, std::time::Duration::from_millis(200)).unwrap_err();
+                assert!(e.to_string().contains("too long") && t.elapsed().as_secs() < 5);
+                assert!(Pdf::open(Path::new("/nonexistent.pdf"), Some("x")).is_err());
+                let e = Pdf::open(Path::new("/nonexistent.pdf"), Some("x")).err().unwrap();
+                assert!(format!("{e:#}").contains("passwords are not supported"));
             }
 
             #[test]
