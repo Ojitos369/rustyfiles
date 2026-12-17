@@ -3020,7 +3020,9 @@ pub mod look {
             if !crate::thumbnails::decodable(path) {
                 return None;
             }
+            // header only: `into_decoder` reads no pixels, so this is cheap even for a huge picture
             let mut dec = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+            dec.set_limits(crate::thumbnails::limits()).ok()?;
             let (w, h) = dec.dimensions();
             let turned = dec.orientation().map(|o| matches!(o,
                 image::metadata::Orientation::Rotate90 | image::metadata::Orientation::Rotate270
@@ -3028,27 +3030,39 @@ pub mod look {
             Some(if turned { (h, w) } else { (w, h) })
         }
 
-        fn animated_gif(path: &Path, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
-            use image::AnimationDecoder;
+        /// Most frames and most bytes (after shrinking) an animation may keep in memory.
+        const MAX_GIF_FRAMES: usize = 300;
+        const MAX_GIF_BYTES: usize = 256 * 1024 * 1024;
+
+        /// An animated GIF as shrunk frames, shrunk one at a time so the originals are never all held at once.
+        /// `Ok(None)` for a still picture; `Err` when the animation passes the frame or memory budget.
+        fn animated_gif(path: &Path, max_side: u32) -> anyhow::Result<Option<Vec<(Bgra, u32)>>> {
+            use image::{AnimationDecoder, ImageDecoder};
             if path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() != Some("gif") {
-                return None;
+                return Ok(None);
             }
-            let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-            let frames = image::codecs::gif::GifDecoder::new(file).ok()?.into_frames().collect_frames().ok()?;
-            if frames.len() < 2 {
-                return None;
-            }
-            Some(frames.into_iter().map(|f| {
+            let file = std::io::BufReader::new(std::fs::File::open(path)?);
+            let mut dec = image::codecs::gif::GifDecoder::new(file)?;
+            dec.set_limits(crate::thumbnails::limits())?;
+            let mut out: Vec<(Bgra, u32)> = Vec::new();
+            let mut bytes = 0usize;
+            for f in dec.into_frames() {
+                let f = f?;
+                anyhow::ensure!(out.len() < MAX_GIF_FRAMES, "this animation has more than {MAX_GIF_FRAMES} frames");
                 let (n, d) = f.delay().numer_denom_ms();
                 let ms = if d == 0 { 100 } else { (n / d).max(20) };
-                (crate::thumbnails::to_bgra(&crate::thumbnails::fit(f.into_buffer(), max_side)), ms)
-            }).collect())
+                let b = crate::thumbnails::to_bgra(&crate::thumbnails::fit(f.into_buffer(), max_side));
+                bytes = bytes.saturating_add(b.data.len());
+                anyhow::ensure!(bytes <= MAX_GIF_BYTES, "this animation is too large to show");
+                out.push((b, ms));
+            }
+            Ok(if out.len() < 2 { None } else { Some(out) })
         }
 
         pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
             let img = crate::thumbnails::open_oriented(path)?;
             let (width, height) = img.dimensions();
-            let frames = match animated_gif(path, max_side) {
+            let frames = match animated_gif(path, max_side)? {
                 Some(f) => f,
                 None => vec![(crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side)), 0)],
             };
@@ -3969,6 +3983,21 @@ pub mod rotate {
                 assert_eq!(small.frames[0].0.width, 10, "{name}");
             }
             assert!(crate::platform::look::decode::decode_full(&d.join("nope.png"), 0).is_err());
+            // a picture past the size cap is refused with an error, not decoded
+            let wide = d.join("wide.png");
+            image::GrayImage::from_pixel(17000, 1, image::Luma([1])).save(&wide).unwrap();
+            assert!(crate::platform::look::decode::decode_full(&wide, 0).is_err());
+            assert_eq!(crate::platform::look::decode::dimensions(&wide), None);
+            // an animation with too many frames is refused
+            let gif = d.join("many.gif");
+            {
+                let mut enc = image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif).unwrap());
+                for _ in 0..301 {
+                    enc.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])))).unwrap();
+                }
+            }
+            let e = crate::platform::look::decode::decode_full(&gif, 0).err().expect("must refuse");
+            assert!(e.to_string().contains("frames"), "{e}");
             let _ = std::fs::remove_dir_all(&d);
         }
     }
