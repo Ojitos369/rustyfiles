@@ -12,17 +12,31 @@ pub static SMOOTH_SCROLL: AtomicBool = AtomicBool::new(false);
 pub fn set_frame_dark(_dark: Option<bool>) {}
 
 pub mod dnd_hint {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     pub const NONE: u32 = 0;
     pub const COPY: u32 = 1;
     pub const MOVE: u32 = 2;
     pub const LINK: u32 = 4;
 
-    static HINT: AtomicU32 = AtomicU32::new(COPY);
+    static HINT: AtomicU32 = AtomicU32::new(NONE);
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
 
     pub fn set(bits: u32) {
         HINT.store(bits, Ordering::Relaxed);
+        GENERATION.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn get() -> u32 {
+        HINT.load(Ordering::Acquire)
+    }
+
+    pub fn reset() {
+        HINT.store(NONE, Ordering::Release);
+    }
+
+    pub fn generation() -> u64 {
+        GENERATION.load(Ordering::Acquire)
     }
 
     pub fn allowed() -> u32 {
@@ -90,5 +104,29 @@ pub mod hybrid {
 
     pub fn current_backend_label() -> &'static str {
         "CPU"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dnd_hint;
+
+    #[test]
+    fn dnd_hint_tracks_single_source_of_truth_and_resets_to_none() {
+        dnd_hint::reset();
+        assert_eq!(dnd_hint::get(), dnd_hint::NONE);
+        let g0 = dnd_hint::generation();
+
+        dnd_hint::set(dnd_hint::MOVE);
+        assert_eq!(dnd_hint::get(), dnd_hint::MOVE);
+        let g1 = dnd_hint::generation();
+        assert!(g1 > g0);
+
+        dnd_hint::set(dnd_hint::LINK);
+        assert_eq!(dnd_hint::get(), dnd_hint::LINK);
+        assert!(dnd_hint::generation() > g1);
+
+        dnd_hint::reset();
+        assert_eq!(dnd_hint::get(), dnd_hint::NONE);
     }
 }

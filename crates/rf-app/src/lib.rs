@@ -136,6 +136,8 @@ mod taskbar_preview;
 mod taskbar_preview;
 mod update_splash;
 mod shelf_view;
+#[cfg(not(windows))]
+mod drag_preview;
 mod status_center;
 mod stopped_drives;
 mod usb_hotkey;

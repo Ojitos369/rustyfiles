@@ -10126,6 +10126,19 @@ impl FolderView {
                             cx.notify();
                         }
                     }))
+                    .when(cfg!(not(windows)), |d| {
+                        let drop_dir = self.current_dir().or_else(|| self.shell_dest());
+                        let drop_tint = p.accent.opacity(0.06);
+                        d.drag_over::<ExternalPaths>(move |s, paths, _, _| {
+                            if let Some(ref dir) = drop_dir
+                                && valid_item_drop(paths.paths(), dir, true)
+                            {
+                                s.bg(drop_tint)
+                            } else {
+                                s
+                            }
+                        })
+                    })
                     .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
                         // (only while the pointer is over the list: every listener hears every move, and the tree's or a tab's
                         // own effect must not be overwritten by the list's)
@@ -13638,6 +13651,11 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
             if is_dir {
                 show_drop_effect(ev.drag(cx).paths(), &target);
             } else {
+                #[cfg(not(windows))]
+                if !valid_item_drop(ev.drag(cx).paths(), &target, false) {
+                    gpui_windows::dnd_hint::set(gpui_windows::dnd_hint::NONE);
+                    return;
+                }
                 gpui_windows::dnd_hint::set(gpui_windows::dnd_hint::COPY);
             }
         }
@@ -13690,12 +13708,18 @@ pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path) {
     if crate::convert_ring::is_open() {
         return;
     }
+    #[cfg(not(windows))]
+    if rf_win::dnd::is_invalid_drop(paths, dir) {
+        gpui_windows::dnd_hint::set(gpui_windows::dnd_hint::NONE);
+        return;
+    }
     let t = rf_win::dnd::default_transfer(paths, dir, false, false);
     log::debug!("drag over {}: {t:?} ({} item(s), the first {:?})", dir.display(), paths.len(), paths.first());
-    gpui_windows::dnd_hint::set(match t {
+    let hint = match t {
         rf_win::fileops::Transfer::Move => gpui_windows::dnd_hint::MOVE,
         rf_win::fileops::Transfer::Copy => gpui_windows::dnd_hint::COPY,
-    });
+    };
+    gpui_windows::dnd_hint::set(hint);
 }
 
 /// [`show_drop_effect`] as a drag-move listener of a drop target, for the moves over it.
