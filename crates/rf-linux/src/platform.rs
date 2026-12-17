@@ -1339,8 +1339,11 @@ pub mod fileactions {
 }
 
 pub mod fileinfo {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
 
+    pub const READONLY: u32 = 0x1;
+    pub const HIDDEN: u32 = 0x2;
     pub const ARCHIVE: u32 = 0x20;
     pub const NOT_INDEXED: u32 = 0x2000;
     pub const COMPRESSED: u32 = 0x800;
@@ -1359,31 +1362,172 @@ pub mod fileinfo {
         pub type_name: Option<String>,
     }
 
-    pub fn info(path: &Path) -> std::io::Result<Info> {
-        let meta = std::fs::symlink_metadata(path)?;
-        Ok(Info {
-            is_dir: meta.is_dir(),
-            size: if meta.is_dir() { 0 } else { meta.len() },
-            ..Default::default()
-        })
+    fn ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
+        t.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
     }
-    pub fn size_on_disk(_path: &Path) -> Option<u64> { None }
+
+    fn attrs_of(path: &Path, meta: &std::fs::Metadata) -> u32 {
+        let mut attrs = 0u32;
+        if !meta.file_type().is_symlink() && (meta.mode() & 0o222) == 0 {
+            attrs |= READONLY;
+        }
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
+            attrs |= HIDDEN;
+        }
+        attrs
+    }
+
+    pub fn info(path: &Path) -> std::io::Result<Info> {
+        let mut out = info_for_totals(path)?;
+        if !out.is_dir {
+            out.opens_with = opens_with(path);
+            out.type_name = type_name(path);
+        }
+        Ok(out)
+    }
+
+    pub fn size_on_disk(path: &Path) -> Option<u64> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.is_dir() {
+            None
+        } else {
+            Some(meta.blocks().saturating_mul(512))
+        }
+    }
+
     pub fn opens_with(path: &Path) -> Option<String> { crate::open::opens_with(path) }
     pub fn type_name(_path: &Path) -> Option<String> { None }
     pub fn zone_blocked(_path: &Path) -> bool { false }
     pub fn streams(_path: &Path) -> Vec<(String, u64)> { Vec::new() }
     pub fn mark_downloaded(_path: &Path, _from: &str) -> std::io::Result<()> { Ok(()) }
     pub fn unblock(_path: &Path) -> std::io::Result<()> { Ok(()) }
-    pub fn set_flags(_path: &Path, _readonly: Option<bool>, _hidden: Option<bool>) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs(_path: &Path, _set: u32, _clear: u32) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs_tree(_dir: &Path, _set: u32, _clear: u32, _cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { Ok(0) }
+    pub fn set_flags(path: &Path, readonly: Option<bool>, _hidden: Option<bool>) -> std::io::Result<()> {
+        match readonly {
+            Some(true) => set_attrs(path, READONLY, 0),
+            Some(false) => set_attrs(path, 0, READONLY),
+            None => Ok(()),
+        }
+    }
+    pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> {
+        let want_ro = if set & READONLY != 0 {
+            Some(true)
+        } else if clear & READONLY != 0 {
+            Some(false)
+        } else {
+            None
+        };
+        let Some(ro) = want_ro else { return Ok(()) };
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mode = meta.mode() & 0o7777;
+        let next = if ro { mode & !0o222 } else { mode | 0o200 };
+        if next != mode {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(next))?;
+        }
+        Ok(())
+    }
+    pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> {
+        let mut count = 0usize;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            if cancel() {
+                break;
+            }
+            set_attrs(&p, set, clear)?;
+            count += 1;
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                for entry in rd.flatten() {
+                    let child = entry.path();
+                    if std::fs::symlink_metadata(&child).is_ok_and(|m| m.is_dir()) {
+                        stack.push(child);
+                    } else {
+                        if cancel() {
+                            break;
+                        }
+                        set_attrs(&child, set, clear)?;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok(count)
+    }
     pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
     pub fn share_of(_dir: &Path) -> Option<String> { None }
     /// Windows keeps a file's access time when it is read; Linux has nothing to put back, so this only runs `read`.
     pub fn keeping_access_time<T>(_path: &Path, read: impl FnOnce() -> T) -> T { read() }
-    pub fn info_for_totals(path: &Path) -> std::io::Result<Info> { info(path) }
+    pub fn info_for_totals(path: &Path) -> std::io::Result<Info> {
+        let meta = std::fs::symlink_metadata(path)?;
+        let is_dir = meta.is_dir();
+        Ok(Info {
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            size_on_disk: if is_dir { None } else { Some(meta.blocks().saturating_mul(512)) },
+            created_ms: ms(meta.created()),
+            modified_ms: ms(meta.modified()),
+            accessed_ms: ms(meta.accessed()),
+            attrs: attrs_of(path, &meta),
+            opens_with: None,
+            type_name: None,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn info_reads_size_timestamps_and_readonly_hidden_attrs() {
+            let base = std::env::temp_dir().join(format!("rf-linux-fileinfo-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+
+            let f = base.join(".secret.txt");
+            std::fs::write(&f, b"hello world").unwrap();
+            let i = info(&f).unwrap();
+            assert!(!i.is_dir);
+            assert_eq!(i.size, 11);
+            assert!(i.size_on_disk.is_some());
+            assert!(i.modified_ms > 0);
+            assert!(i.accessed_ms > 0);
+            assert_ne!(i.attrs & HIDDEN, 0);
+            assert_eq!(i.attrs & READONLY, 0);
+
+            set_attrs(&f, READONLY, 0).unwrap();
+            let i_ro = info(&f).unwrap();
+            assert_ne!(i_ro.attrs & READONLY, 0);
+
+            set_flags(&f, Some(false), None).unwrap();
+            let i_rw = info(&f).unwrap();
+            assert_eq!(i_rw.attrs & READONLY, 0);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn new_folder_and_text_file_avoid_collisions() {
+            let base = std::env::temp_dir().join(format!("rf-linux-newitem-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+
+            let d1 = crate::fileops::new_folder(&base, "New folder").unwrap();
+            let d2 = crate::fileops::new_folder(&base, "New folder").unwrap();
+            assert!(d1.is_dir() && d2.is_dir() && d1 != d2);
+
+            let f1 = crate::fileops::new_text_file(&base, "note.txt").unwrap();
+            let f2 = crate::fileops::new_text_file(&base, "note.txt").unwrap();
+            assert!(f1.is_file() && f2.is_file() && f1 != f2);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
 }
 
 pub mod fileops {
