@@ -1162,10 +1162,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let p1 = crate::platform::fileops::unique_name(&dir, "Captura 2026-12-17 09.30.12", ".png");
+        assert_eq!(p1.file_name().and_then(|n| n.to_str()), Some("Captura 2026-12-17 09.30.12.png"));
         std::fs::write(&p1, &bytes).unwrap();
         let p2 = crate::platform::fileops::unique_name(&dir, "Captura 2026-12-17 09.30.12", ".png");
-        assert_ne!(p1, p2);
+        assert_eq!(p2.file_name().and_then(|n| n.to_str()), Some("Captura 2026-12-17 09.30.12 (2).png"));
         std::fs::write(&p2, &bytes).unwrap();
+
+        // A dangling symlink at the target name counts as taken so create_new(true) will not fail with EEXIST.
+        let p3_expected = dir.join("Captura 2026-12-17 09.30.12 (3).png");
+        std::os::unix::fs::symlink(dir.join("missing-target.png"), &p3_expected).unwrap();
+        let p4 = crate::platform::fileops::unique_name(&dir, "Captura 2026-12-17 09.30.12", ".png");
+        assert_eq!(p4.file_name().and_then(|n| n.to_str()), Some("Captura 2026-12-17 09.30.12 (4).png"));
+
+        // Bare extension without leading dot (used by local callers like new_text_file) also yields a single dot.
+        let bare = crate::platform::fileops::unique_name(&dir, "nota", "txt");
+        assert_eq!(bare.file_name().and_then(|n| n.to_str()), Some("nota.txt"));
 
         let reopened = image::open(&p1).unwrap().into_rgba8();
         assert_eq!(reopened.dimensions(), (4, 4));

@@ -1551,13 +1551,20 @@ pub mod fileops {
         }
     }
     pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-        let base = if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
-        let first = dir.join(&base);
-        if !first.exists() { return first; }
+        // Match rf_win::fileops::unique_name (ext carries its leading '.', e.g. ".png"), while
+        // still accepting a bare extension like "txt" from local callers.
+        let dot_ext: std::borrow::Cow<'_, str> = if ext.is_empty() || ext.starts_with('.') {
+            std::borrow::Cow::Borrowed(ext)
+        } else {
+            std::borrow::Cow::Owned(format!(".{ext}"))
+        };
+        // Use symlink_metadata so a dangling symlink counts as taken and create_new(true) does not hit EEXIST.
+        let taken = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        let first = dir.join(format!("{stem}{dot_ext}"));
+        if !taken(&first) { return first; }
         for n in 2..=9999 {
-            let name = if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") };
-            let p = dir.join(name);
-            if !p.exists() { return p; }
+            let p = dir.join(format!("{stem} ({n}){dot_ext}"));
+            if !taken(&p) { return p; }
         }
         first
     }

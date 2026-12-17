@@ -1703,8 +1703,44 @@ fn clipboard_item_as_pasted(cx: &App) -> Option<Pasted> {
 }
 
 /// Writes the clipboard's text or picture into `dir` as a new file ("Yapıştırılan metin ....txt", "Yapıştırılan resim ....png"; a
+/// picture is saved in the format Settings names, PNG unless it says otherwise), then selects it with its rename box open, as a new
+/// file is.
+#[cfg(windows)]
+fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &mut App) {
+    let format = cx.global::<crate::settings::Settings>().paste_image_format;
+    let task = cx.background_spawn(async move {
+        let (label, ext, bytes) = match what {
+            Pasted::Text(t) => (t!("Yapıştırılan metin"), ".txt", t.into_bytes()),
+            Pasted::Png(png) if format == crate::settings::PasteImageFormat::Png => (t!("Yapıştırılan resim"), ".png", png),
+            Pasted::Png(png) => {
+                let img = image::load_from_memory(&png)?.into_rgba8();
+                (t!("Yapıştırılan resim"), format.ext(), encode_pasted_image(&img, format)?)
+            }
+            Pasted::Rgba { w, h, rgba } => {
+                let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| anyhow::anyhow!("picture size"))?;
+                (t!("Yapıştırılan resim"), format.ext(), encode_pasted_image(&img, format)?)
+            }
+        };
+        let stem = pasted_stem(label, chrono::Local::now().naive_local());
+        let path = fileops::unique_name(&dir, &stem, ext);
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))?;
+        anyhow::Ok(path)
+    });
+    cx.spawn(async move |cx| match task.await {
+        Ok(path) => {
+            crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            let _ = view.update(cx, |v, cx| v.expect_new_item(name, cx));
+        }
+        Err(e) => log::warn!("paste as a file: {e:#}"),
+    })
+    .detach();
+}
+
+/// Writes the clipboard's text or picture into `dir` as a new file ("Yapıştırılan metin ....txt", "Yapıştırılan resim ....png"; a
 /// picture is saved in the format Settings names, PNG unless it says otherwise) via Status Center so it reports progress and can
 /// be cancelled/undone, then selects it with its rename box open, as a new file is.
+#[cfg(not(windows))]
 fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &mut App) {
     let format = cx.global::<crate::settings::Settings>().paste_image_format;
     let title = format!("{}: {}", t!("Yapıştırılıyor"), dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string()));
