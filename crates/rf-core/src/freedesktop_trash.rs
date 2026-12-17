@@ -66,8 +66,8 @@ pub fn escape_path(path: &Path) -> String {
 }
 
 /// The reverse of [`escape_path`]: `%XX` becomes the byte, anything else is
-/// kept as it is, and the bytes are read back as UTF-8 (a broken sequence is
-/// replaced, never a panic).
+/// kept as it is, and the bytes become the path as they are (on Unix a name
+/// that is not UTF-8 survives; elsewhere a broken sequence is replaced).
 pub fn unescape_path(escaped: &str) -> PathBuf {
     let bytes = escaped.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -83,7 +83,15 @@ pub fn unescape_path(escaped: &str) -> PathBuf {
         out.push(bytes[i]);
         i += 1;
     }
-    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    }
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -166,6 +174,24 @@ pub fn unique_name(name: &str, exists: &dyn Fn(&str) -> bool) -> String {
     }
 }
 
+/// The longest name (bytes) used in `files/`: the `.trashinfo` twin adds 10 bytes and a number up to 6, and a
+/// file name may not pass 255 bytes (NAME_MAX), or the info record could never be created.
+const MAX_TRASH_NAME: usize = 235;
+
+/// `name` cut (at a character boundary, keeping a short extension) so that it and its info file fit NAME_MAX.
+pub fn fit_name(name: &str) -> String {
+    if name.len() <= MAX_TRASH_NAME {
+        return name.to_string();
+    }
+    let ext = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).filter(|e| e.len() <= 16).unwrap_or_default();
+    let stem = &name[..name.len() - ext.len()];
+    let mut cut = MAX_TRASH_NAME - ext.len();
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{ext}", &stem[..cut])
+}
+
 /// The name itself for `n == 0`, then `report 1.txt`, `report 2.txt`, ...
 fn numbered_name(name: &str, n: u32) -> String {
     if n == 0 {
@@ -235,10 +261,26 @@ impl Trash {
         self.root.join("info")
     }
 
-    /// Makes `files/` and `info/` when they are not there yet.
+    /// Makes the trash, `files/` and `info/` when they are not there yet, private to the user (mode 0700, as
+    /// the specification asks). Parents above the trash keep the default mode.
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(self.files_dir())?;
-        std::fs::create_dir_all(self.info_dir())
+        use std::os::unix::fs::DirBuilderExt;
+        if let Some(parent) = self.root.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        for d in [self.root.clone(), self.files_dir(), self.info_dir()] {
+            match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// `files/` and `info/` must be real directories of the trash, not links to somewhere else.
+    fn own_dir(dir: &Path) -> bool {
+        std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
     }
 
     /// Moves `paths` into the trash, one `.trashinfo` file each, and says for
@@ -261,6 +303,7 @@ impl Trash {
         }
         self.ensure_dirs()?;
         let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?.to_string_lossy().into_owned();
+        let name = fit_name(&name);
         let files = self.files_dir();
         let info = self.info_dir();
         // The specification has the `.trashinfo` created first, with O_EXCL:
@@ -368,6 +411,8 @@ impl Trash {
                 std::fs::create_dir_all(parent)?;
             }
         }
+        // `move_path` claims the destination exclusively, so a file that appeared since the check above is
+        // never overwritten (the error comes back and the item stays trashed).
         move_path(&item.trashed_path, &item.original_path)?;
         let info_path = self.info_dir().join(format!("{}.trashinfo", item.name));
         let _ = std::fs::remove_file(info_path);
@@ -376,19 +421,46 @@ impl Trash {
 
     /// Deletes every item in the trash for good (its file and its `.trashinfo`
     /// file). A failure on one item does not stop the rest; the first error is
-    /// reported at the end. An empty or missing trash is not an error.
+    /// reported at the end and that item keeps its record, so it still lists.
+    /// `files/` and `info/` must be real directories of the trash (a link there
+    /// is refused: it would make this delete someone else's folder). An empty
+    /// or missing trash is not an error.
     pub fn empty(&self) -> std::io::Result<()> {
+        let (files, info) = (self.files_dir(), self.info_dir());
+        for d in [&files, &info] {
+            match std::fs::symlink_metadata(d) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a real directory", d.display()))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut first_err: Option<std::io::Error> = None;
-        for dir in [self.files_dir(), self.info_dir()] {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
+        let mut note = |e: std::io::Error| {
+            first_err.get_or_insert(e);
+        };
+        if Self::own_dir(&files) {
+            for entry in std::fs::read_dir(&files)?.flatten() {
                 let p = entry.path();
-                let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-                if let Err(e) = r {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                match if is_dir { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) } {
+                    Ok(()) => {
+                        let mut twin = entry.file_name();
+                        twin.push(".trashinfo");
+                        let _ = std::fs::remove_file(info.join(twin));
+                    }
+                    Err(e) => note(e),
+                }
+            }
+        }
+        if Self::own_dir(&info) {
+            // records whose file is already gone (a hand-deleted item) are only noise now
+            for entry in std::fs::read_dir(&info)?.flatten() {
+                let p = entry.path();
+                let Some(stem) = p.file_stem() else { continue };
+                if p.extension().is_some_and(|e| e == "trashinfo") && std::fs::symlink_metadata(files.join(stem)).is_err() {
+                    if let Err(e) = std::fs::remove_file(&p) {
+                        note(e);
                     }
                 }
             }
@@ -428,44 +500,69 @@ fn absolute(path: &Path) -> PathBuf {
     }
 }
 
-/// Moves a file or a whole folder: a rename where that works, and a copy
-/// followed by a delete where the two live on different filesystems (a rename
-/// across devices fails with `CrossesDevices`). Only that error takes the copy
-/// path: any other failure is reported as it is, so a permission problem is
-/// not hidden behind a half-copied tree.
+/// Moves a file or a whole folder, and never onto something that is there already. The destination name is
+/// claimed first (`create_new` for a file, `create_dir` for a folder, which fail if the name is taken), then the
+/// item is renamed over that placeholder; across filesystems (`CrossesDevices`) the placeholder is dropped and
+/// the item is copied under a fresh name, a partial copy being removed if it fails. Any other failure is
+/// reported as it is, so a permission problem is not hidden behind a half-copied tree.
 #[cfg(target_os = "linux")]
 fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    // `symlink_metadata`, not `is_dir`: a link to a folder is moved and removed as a link.
+    let is_dir = std::fs::symlink_metadata(from)?.is_dir();
+    let release = || if is_dir { std::fs::remove_dir(to) } else { std::fs::remove_file(to) };
+    if is_dir {
+        std::fs::create_dir(to)?;
+    } else {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    }
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            let _ = release();
             copy_tree(from, to)?;
-            // `symlink_metadata`, not `is_dir`: a link to a folder is removed
-            // as a link, never as the folder it points at.
-            let is_dir = std::fs::symlink_metadata(from).map(|m| m.is_dir()).unwrap_or(false);
             if is_dir { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) }
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            let _ = release();
+            Err(e)
+        }
     }
 }
 
-/// Copies a file, or a folder with everything under it, to `to`. A symbolic
-/// link is copied as a link, pointing where it pointed: `is_dir` and
-/// `fs::copy` follow links, so without this a link trashed across devices
-/// would turn into a copy of its target (and a dangling link would fail).
+/// Copies a file, or a folder with everything under it, to `to`, which must not exist (nothing is overwritten).
+/// A symbolic link is copied as a link, pointing where it pointed: `is_dir` and `fs::copy` follow links, so
+/// without this a link trashed across devices would turn into a copy of its target (and a dangling link would
+/// fail). A copy that fails halfway leaves nothing behind.
 #[cfg(target_os = "linux")]
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let meta = std::fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
         std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
     } else if meta.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        std::fs::create_dir(to)?;
+        let r = (|| {
+            for entry in std::fs::read_dir(from)? {
+                let entry = entry?;
+                copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            }
+            Ok(())
+        })();
+        if r.is_err() {
+            let _ = std::fs::remove_dir_all(to);
         }
-        Ok(())
+        r
     } else {
-        std::fs::copy(from, to).map(|_| ())
+        let r = (|| {
+            let mut src = std::fs::File::open(from)?;
+            let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+            let r = std::io::copy(&mut src, &mut dst).and_then(|_| dst.set_permissions(meta.permissions()));
+            if r.is_err() {
+                let _ = std::fs::remove_file(to);
+            }
+            r
+        })();
+        r
     }
 }
 
@@ -751,5 +848,124 @@ mod linux_tests {
         assert_eq!(home_trash_dir_from(None, Some("/home/sijan")), Some(PathBuf::from("/home/sijan/.local/share/Trash")));
         assert_eq!(home_trash_dir_from(None, None), None);
         assert_eq!(home_trash_dir_from(Some(""), Some("")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_root() -> bool {
+        std::env::var("USER").is_ok_and(|u| u == "root") || fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0).unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_original_path_comes_back_byte_for_byte() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let raw = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/caf\xE9 \xFF/x.txt".to_vec()));
+        let text = format_trashinfo(&raw, "2026-12-11T00:00:00");
+        assert_eq!(parse_trashinfo(&text).unwrap().0.as_os_str().as_bytes(), raw.as_os_str().as_bytes());
+    }
+
+    #[test]
+    fn a_long_name_is_cut_so_its_trashinfo_fits() {
+        let long = format!("{}.txt", "\u{e7}".repeat(200));
+        let fit = fit_name(&long);
+        assert!(fit.len() + ".trashinfo".len() <= 255 && fit.ends_with(".txt"));
+        assert_eq!(fit_name("short.txt"), "short.txt");
+        let (trash, root) = test_trash("longname");
+        let f = root.join("a".repeat(250));
+        write_file(&f, "x");
+        let done = trash.trash(std::slice::from_ref(&f));
+        assert!(done[0].1.is_ok(), "{:?}", done[0].1);
+        assert_eq!(trash.list().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_trash_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (trash, root) = test_trash("modes");
+        write_file(&root.join("a.txt"), "x");
+        trash.trash(&[root.join("a.txt")])[0].1.as_ref().unwrap();
+        for d in [trash.root().to_path_buf(), trash.files_dir(), trash.info_dir()] {
+            assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_refuses_a_files_dir_that_is_a_link_and_leaves_the_target_alone() {
+        let (trash, root) = test_trash("emptylink");
+        let other = root.join("precious");
+        fs::create_dir_all(&other).unwrap();
+        write_file(&other.join("keep.txt"), "keep");
+        fs::create_dir_all(trash.root()).unwrap();
+        std::os::unix::fs::symlink(&other, trash.files_dir()).unwrap();
+        fs::create_dir_all(trash.info_dir()).unwrap();
+        assert!(trash.empty().is_err());
+        assert!(other.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_keeps_the_record_of_an_item_it_could_not_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let (trash, root) = test_trash("emptykeep");
+        write_file(&root.join("ok.txt"), "x");
+        fs::create_dir_all(root.join("stuck")).unwrap();
+        write_file(&root.join("stuck/inner.txt"), "x");
+        for r in trash.trash(&[root.join("ok.txt"), root.join("stuck")]) {
+            r.1.unwrap();
+        }
+        fs::set_permissions(trash.files_dir().join("stuck"), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(trash.empty().is_err());
+        let left = trash.list().unwrap();
+        assert_eq!(left.len(), 1, "the stuck item must still list");
+        assert_eq!(left[0].name, "stuck");
+        fs::set_permissions(trash.files_dir().join("stuck"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(trash.empty().is_ok());
+        assert!(trash.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moving_never_replaces_a_file_or_folder_that_is_there() {
+        let (_t, root) = test_trash("noreplace");
+        write_file(&root.join("src.txt"), "new");
+        write_file(&root.join("dst.txt"), "old");
+        let e = move_path(&root.join("src.txt"), &root.join("dst.txt")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(root.join("dst.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(root.join("src.txt")).unwrap(), "new");
+        fs::create_dir_all(root.join("sd")).unwrap();
+        fs::create_dir_all(root.join("dd")).unwrap();
+        assert!(move_path(&root.join("sd"), &root.join("dd")).is_err());
+        assert!(root.join("sd").exists());
+        move_path(&root.join("src.txt"), &root.join("fresh.txt")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("fresh.txt")).unwrap(), "new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_copy_leaves_no_partial_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let (_t, root) = test_trash("partial");
+        fs::create_dir_all(root.join("tree/sub")).unwrap();
+        write_file(&root.join("tree/a.txt"), "a");
+        write_file(&root.join("tree/sub/b.txt"), "b");
+        fs::set_permissions(root.join("tree/sub/b.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(copy_tree(&root.join("tree"), &root.join("copy")).is_err());
+        assert!(!root.join("copy").exists());
+        fs::set_permissions(root.join("tree/sub/b.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

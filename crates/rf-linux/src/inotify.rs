@@ -199,4 +199,30 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn rename_reports_old_and_new_names_and_stat_sees_only_new() {
+        let d = scratch("rename-watch");
+        let old = d.join("antes.txt");
+        std::fs::write(&old, b"hola").unwrap();
+        let (tx, rx) = channel();
+        let w = watch(&d, Duration::from_millis(50), move |b| {
+            let _ = tx.send(b);
+        })
+        .unwrap();
+
+        assert!(crate::fileops::rename(&old, "después.txt").unwrap());
+        let (names, rescan) = gather(&rx, |n, _| n.iter().any(|s| s == "antes.txt") && n.iter().any(|s| s == "después.txt"));
+        assert!(!rescan);
+        assert!(names.contains(&"antes.txt".to_string()));
+        assert!(names.contains(&"después.txt".to_string()));
+
+        // Mirror what FolderView's watcher callback does: stat_entry on each reported name
+        assert!(crate::stat_entry(&d, "antes.txt").unwrap().is_none());
+        let entry = crate::stat_entry(&d, "después.txt").unwrap().expect("renamed entry must exist");
+        assert_eq!(entry.name.as_ref(), "después.txt");
+
+        drop(w);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

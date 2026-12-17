@@ -703,4 +703,25 @@ mod tests {
         assert_eq!(std::fs::read(d.join("out/a")).unwrap(), b"old", "a failed move leaves the destination as it was");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// Move between two file systems (tmpfs to disk): renameat2 fails with EXDEV, so it copies and removes the source.
+    #[test]
+    fn a_move_across_file_systems_copies_then_removes_the_source() {
+        let shm = PathBuf::from("/dev/shm");
+        if !shm.is_dir() {
+            return;
+        }
+        let src_dir = shm.join(format!("rf-linux-xdev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src_dir);
+        std::fs::create_dir_all(src_dir.join("tree/sub")).unwrap();
+        std::fs::write(src_dir.join("tree/sub/f"), b"data").unwrap();
+        std::fs::write(src_dir.join("one.txt"), b"1").unwrap();
+        let d = scratch("xdev");
+        assert!(transfer(Transfer::Move, &[src_dir.join("tree"), src_dir.join("one.txt")], &d, &tracker()).unwrap());
+        assert_eq!(std::fs::read(d.join("tree/sub/f")).unwrap(), b"data");
+        assert_eq!(std::fs::read(d.join("one.txt")).unwrap(), b"1");
+        assert!(!src_dir.join("tree").exists() && !src_dir.join("one.txt").exists());
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

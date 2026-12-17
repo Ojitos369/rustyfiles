@@ -1323,8 +1323,27 @@ impl FolderView {
                     let (src, dst) = (f2.clone(), f2.with_file_name(&n2));
                     let clash = cx
                         .background_spawn(async move {
-                            let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
-                            !case_only && std::fs::symlink_metadata(&dst).is_ok()
+                            #[cfg(windows)]
+                            {
+                                let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
+                                !case_only && std::fs::symlink_metadata(&dst).is_ok()
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let Ok(dst_meta) = std::fs::symlink_metadata(&dst) else { return false };
+                                let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
+                                if !case_only {
+                                    return true;
+                                }
+                                use std::os::unix::fs::MetadataExt;
+                                match std::fs::symlink_metadata(&src) {
+                                    Ok(src_meta) => {
+                                        let same_inode = src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino();
+                                        !(same_inode && (src_meta.is_dir() || src_meta.nlink() == 1))
+                                    }
+                                    Err(_) => true,
+                                }
+                            }
                         })
                         .await;
                     if clash {
@@ -1370,6 +1389,11 @@ impl FolderView {
                         other => {
                             if let Ok(Err(e)) = other {
                                 log::warn!("rename: {e:#}");
+                                #[cfg(not(windows))]
+                                {
+                                    let msg = format!("{n2}\n\n{e:#}");
+                                    let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Yeniden adlandır"), msg, window, cx));
+                                }
                             }
                             // nothing to wait for
                             let _ = this.update(cx, |v, cx| v.rename_failed(cx));

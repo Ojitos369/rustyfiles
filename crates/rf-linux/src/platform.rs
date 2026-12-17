@@ -1267,7 +1267,100 @@ pub mod fileactions {
         if worked { Ok(()) } else { Err(first_error.unwrap_or_else(|| anyhow::anyhow!("the wallpaper was not set"))) }
     }
 
-    pub fn install_font_for_user(_path: &Path) -> anyhow::Result<PathBuf> { anyhow::bail!("not implemented on Linux yet") }
+    /// Copies a font into the user's font folder (`$XDG_DATA_HOME/fonts`) and refreshes fontconfig's cache.
+    pub fn install_font_for_user(path: &Path) -> anyhow::Result<PathBuf> {
+        let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .ok_or_else(|| anyhow::anyhow!("cannot find the user's data folder"))?;
+        let dest = install_font_into(path, &base.join("fonts"))?;
+        // fc-cache is optional (apps rescan the folder on their own), so it gets ten seconds and is then dropped
+        if let Ok(mut child) = std::process::Command::new("fc-cache").arg("-f").arg(dest.parent().unwrap_or(&base))
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+        {
+            let start = std::time::Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(None) if start.elapsed() < std::time::Duration::from_secs(10) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Ok(None) | Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Ok(Some(_)) => break,
+                }
+            }
+        }
+        Ok(dest)
+    }
+
+    /// Copies the font into `dir` under a name that is free (`F.ttf`, then `F (2).ttf`...), never over another
+    /// file and never through a link: the copy is made with `create_new`. A font that is already there with
+    /// the same bytes is not copied again.
+    fn install_font_into(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+        let name = path.file_name().ok_or_else(|| anyhow::anyhow!("not a font file"))?;
+        std::fs::create_dir_all(dir)?;
+        let first = dir.join(name);
+        if first == path {
+            return Ok(first);
+        }
+        let bytes = std::fs::read(path)?;
+        let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        for n in 1..=999 {
+            let dest = if n == 1 { first.clone() } else { dir.join(format!("{stem} ({n}){ext}")) };
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    if let Err(e) = f.write_all(&bytes) {
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(e.into());
+                    }
+                    return Ok(dest);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // a regular file with the same bytes: already installed
+                    if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) && std::fs::read(&dest).is_ok_and(|b| b == bytes) {
+                        return Ok(dest);
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("too many fonts with this name in the fonts folder")
+    }
+
+    #[cfg(test)]
+    mod font_tests {
+        #[test]
+        fn font_is_copied_into_the_fonts_folder() {
+            let d = std::env::temp_dir().join(format!("rf-font-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            let f = d.join("My.ttf");
+            std::fs::write(&f, b"font").unwrap();
+            let got = super::install_font_into(&f, &d.join("home/fonts")).unwrap();
+            assert_eq!(std::fs::read(got).unwrap(), b"font");
+            assert!(super::install_font_into(&d.join("missing.ttf"), &d.join("home/fonts")).is_err());
+            // same bytes: already installed, same path back
+            assert_eq!(super::install_font_into(&f, &d.join("home/fonts")).unwrap(), d.join("home/fonts/My.ttf"));
+            // different bytes under the same name: the old one is kept, the new one gets a free name
+            let g = d.join("other/My.ttf");
+            std::fs::create_dir_all(g.parent().unwrap()).unwrap();
+            std::fs::write(&g, b"another font").unwrap();
+            let second = super::install_font_into(&g, &d.join("home/fonts")).unwrap();
+            assert_eq!(second, d.join("home/fonts/My (2).ttf"));
+            assert_eq!(std::fs::read(d.join("home/fonts/My.ttf")).unwrap(), b"font");
+            assert_eq!(std::fs::read(&second).unwrap(), b"another font");
+            // a link in the way (even a dangling one) is never written through
+            let victim = d.join("victim");
+            std::os::unix::fs::symlink(&victim, d.join("home/fonts/Link.ttf")).unwrap();
+            let h = d.join("other/Link.ttf");
+            std::fs::write(&h, b"x").unwrap();
+            let third = super::install_font_into(&h, &d.join("home/fonts")).unwrap();
+            assert_eq!(third, d.join("home/fonts/Link (2).ttf"));
+            assert!(!victim.exists());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 
     #[cfg(test)]
     mod wallpaper_tests {
@@ -1339,8 +1432,11 @@ pub mod fileactions {
 }
 
 pub mod fileinfo {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
 
+    pub const READONLY: u32 = 0x1;
+    pub const HIDDEN: u32 = 0x2;
     pub const ARCHIVE: u32 = 0x20;
     pub const NOT_INDEXED: u32 = 0x2000;
     pub const COMPRESSED: u32 = 0x800;
@@ -1359,31 +1455,195 @@ pub mod fileinfo {
         pub type_name: Option<String>,
     }
 
-    pub fn info(path: &Path) -> std::io::Result<Info> {
-        let meta = std::fs::symlink_metadata(path)?;
-        Ok(Info {
-            is_dir: meta.is_dir(),
-            size: if meta.is_dir() { 0 } else { meta.len() },
-            ..Default::default()
-        })
+    fn ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
+        t.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
     }
-    pub fn size_on_disk(_path: &Path) -> Option<u64> { None }
+
+    fn attrs_of(path: &Path, meta: &std::fs::Metadata) -> u32 {
+        let mut attrs = 0u32;
+        if !meta.file_type().is_symlink() && (meta.mode() & 0o222) == 0 {
+            attrs |= READONLY;
+        }
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
+            attrs |= HIDDEN;
+        }
+        attrs
+    }
+
+    pub fn info(path: &Path) -> std::io::Result<Info> {
+        let mut out = info_for_totals(path)?;
+        if !out.is_dir {
+            out.opens_with = opens_with(path);
+            out.type_name = type_name(path);
+        }
+        Ok(out)
+    }
+
+    pub fn size_on_disk(path: &Path) -> Option<u64> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.is_dir() {
+            None
+        } else {
+            Some(meta.blocks().saturating_mul(512))
+        }
+    }
+
     pub fn opens_with(path: &Path) -> Option<String> { crate::open::opens_with(path) }
     pub fn type_name(_path: &Path) -> Option<String> { None }
     pub fn zone_blocked(_path: &Path) -> bool { false }
     pub fn streams(_path: &Path) -> Vec<(String, u64)> { Vec::new() }
     pub fn mark_downloaded(_path: &Path, _from: &str) -> std::io::Result<()> { Ok(()) }
     pub fn unblock(_path: &Path) -> std::io::Result<()> { Ok(()) }
-    pub fn set_flags(_path: &Path, _readonly: Option<bool>, _hidden: Option<bool>) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs(_path: &Path, _set: u32, _clear: u32) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs_tree(_dir: &Path, _set: u32, _clear: u32, _cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { Ok(0) }
+    pub fn set_flags(path: &Path, readonly: Option<bool>, _hidden: Option<bool>) -> std::io::Result<()> {
+        match readonly {
+            Some(true) => set_attrs(path, READONLY, 0),
+            Some(false) => set_attrs(path, 0, READONLY),
+            None => Ok(()),
+        }
+    }
+    pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> {
+        let want_ro = if set & READONLY != 0 {
+            Some(true)
+        } else if clear & READONLY != 0 {
+            Some(false)
+        } else {
+            None
+        };
+        let Some(ro) = want_ro else { return Ok(()) };
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mode = meta.mode() & 0o7777;
+        let next = if ro { mode & !0o222 } else { mode | 0o200 };
+        if next != mode {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(next))?;
+        }
+        Ok(())
+    }
+    pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> {
+        let mut count = 0usize;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            if cancel() {
+                break;
+            }
+            set_attrs(&p, set, clear)?;
+            count += 1;
+            // Never descend through a symlink (root or nested): its target is outside the selected folder.
+            if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                for entry in rd.flatten() {
+                    let child = entry.path();
+                    if std::fs::symlink_metadata(&child).is_ok_and(|m| m.is_dir()) {
+                        stack.push(child);
+                    } else {
+                        if cancel() {
+                            break;
+                        }
+                        set_attrs(&child, set, clear)?;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok(count)
+    }
     pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
     pub fn share_of(_dir: &Path) -> Option<String> { None }
     /// Windows keeps a file's access time when it is read; Linux has nothing to put back, so this only runs `read`.
     pub fn keeping_access_time<T>(_path: &Path, read: impl FnOnce() -> T) -> T { read() }
-    pub fn info_for_totals(path: &Path) -> std::io::Result<Info> { info(path) }
+    pub fn info_for_totals(path: &Path) -> std::io::Result<Info> {
+        let meta = std::fs::symlink_metadata(path)?;
+        let is_dir = meta.is_dir();
+        Ok(Info {
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            size_on_disk: if is_dir { None } else { Some(meta.blocks().saturating_mul(512)) },
+            created_ms: ms(meta.created()),
+            modified_ms: ms(meta.modified()),
+            accessed_ms: ms(meta.accessed()),
+            attrs: attrs_of(path, &meta),
+            opens_with: None,
+            type_name: None,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn set_attrs_tree_does_not_follow_symlinked_dirs() {
+            let base = std::env::temp_dir().join(format!("rf-attrtree-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let outside = base.join("outside");
+            let inside = base.join("inside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&inside).unwrap();
+            let victim = outside.join("v.txt");
+            std::fs::write(&victim, b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
+            let rootlink = base.join("rootlink");
+            std::os::unix::fs::symlink(&outside, &rootlink).unwrap();
+            set_attrs_tree(&inside, READONLY, 0, &|| false).unwrap();
+            set_attrs_tree(&rootlink, READONLY, 0, &|| false).unwrap();
+            assert_ne!(std::fs::metadata(&victim).unwrap().mode() & 0o200, 0, "target of a symlink was chmod-ed");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn info_reads_size_timestamps_and_readonly_hidden_attrs() {
+            let base = std::env::temp_dir().join(format!("rf-linux-fileinfo-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+
+            let f = base.join(".secret.txt");
+            std::fs::write(&f, b"hello world").unwrap();
+            let i = info(&f).unwrap();
+            assert!(!i.is_dir);
+            assert_eq!(i.size, 11);
+            assert!(i.size_on_disk.is_some());
+            assert!(i.modified_ms > 0);
+            assert!(i.accessed_ms > 0);
+            assert_ne!(i.attrs & HIDDEN, 0);
+            assert_eq!(i.attrs & READONLY, 0);
+
+            set_attrs(&f, READONLY, 0).unwrap();
+            let i_ro = info(&f).unwrap();
+            assert_ne!(i_ro.attrs & READONLY, 0);
+
+            set_flags(&f, Some(false), None).unwrap();
+            let i_rw = info(&f).unwrap();
+            assert_eq!(i_rw.attrs & READONLY, 0);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn new_folder_and_text_file_avoid_collisions() {
+            let base = std::env::temp_dir().join(format!("rf-linux-newitem-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+
+            let d1 = crate::fileops::new_folder(&base, "New folder").unwrap();
+            let d2 = crate::fileops::new_folder(&base, "New folder").unwrap();
+            assert!(d1.is_dir() && d2.is_dir() && d1 != d2);
+
+            let f1 = crate::fileops::new_text_file(&base, "note.txt").unwrap();
+            let f2 = crate::fileops::new_text_file(&base, "note.txt").unwrap();
+            assert!(f1.is_file() && f2.is_file() && f1 != f2);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
 }
 
 pub mod fileops {
@@ -1525,8 +1785,43 @@ pub mod fileops {
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
-    pub fn rename(_path: &Path, _new_name: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+        if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains(['/', '\0']) {
+            anyhow::bail!("invalid file name: {new_name:?}");
+        }
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("cannot rename root path: {}", path.display()))?;
+        let old_name = path.file_name().ok_or_else(|| anyhow::anyhow!("path has no file name: {}", path.display()))?;
+        let to = parent.join(new_name);
+        if old_name == std::ffi::OsStr::new(new_name) {
+            std::fs::symlink_metadata(path)?;
+            return Ok(true);
+        }
+        let same_case_insensitive_entry = || -> bool {
+            use std::os::unix::fs::MetadataExt;
+            let old_s = old_name.to_string_lossy();
+            if old_s.to_lowercase() != new_name.to_lowercase() {
+                return false;
+            }
+            match (std::fs::symlink_metadata(path), std::fs::symlink_metadata(&to)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino() && (a.is_dir() || a.nlink() == 1),
+                _ => false,
+            }
+        };
+        match rename_no_replace(path, &to) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && same_case_insensitive_entry() => {
+                std::fs::rename(path, &to)?;
+                Ok(true)
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) => {
+                if std::fs::symlink_metadata(&to).is_ok() && !same_case_insensitive_entry() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+                }
+                std::fs::rename(path, &to)?;
+                Ok(true)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
     pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::ffi::CString;
@@ -2777,13 +3072,61 @@ pub mod look {
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
-        pub fn decode_full(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        /// Size as shown (EXIF turn applied), read from the header only.
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+            use image::ImageDecoder;
+            if !crate::thumbnails::decodable(path) {
+                return None;
+            }
+            // header only: `into_decoder` reads no pixels, so this is cheap even for a huge picture
+            let mut dec = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+            dec.set_limits(crate::thumbnails::limits()).ok()?;
+            let (w, h) = dec.dimensions();
+            let turned = dec.orientation().map(|o| matches!(o,
+                image::metadata::Orientation::Rotate90 | image::metadata::Orientation::Rotate270
+                | image::metadata::Orientation::Rotate90FlipH | image::metadata::Orientation::Rotate270FlipH)).unwrap_or(false);
+            Some(if turned { (h, w) } else { (w, h) })
         }
-        pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+
+        /// Most frames and most bytes (after shrinking) an animation may keep in memory.
+        const MAX_GIF_FRAMES: usize = 300;
+        const MAX_GIF_BYTES: usize = 256 * 1024 * 1024;
+
+        /// An animated GIF as shrunk frames, shrunk one at a time so the originals are never all held at once.
+        /// `Ok(None)` for a still picture; `Err` when the animation passes the frame or memory budget.
+        fn animated_gif(path: &Path, max_side: u32) -> anyhow::Result<Option<Vec<(Bgra, u32)>>> {
+            use image::{AnimationDecoder, ImageDecoder};
+            if path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() != Some("gif") {
+                return Ok(None);
+            }
+            let file = std::io::BufReader::new(std::fs::File::open(path)?);
+            let mut dec = image::codecs::gif::GifDecoder::new(file)?;
+            dec.set_limits(crate::thumbnails::limits())?;
+            let mut out: Vec<(Bgra, u32)> = Vec::new();
+            let mut bytes = 0usize;
+            for f in dec.into_frames() {
+                let f = f?;
+                anyhow::ensure!(out.len() < MAX_GIF_FRAMES, "this animation has more than {MAX_GIF_FRAMES} frames");
+                let (n, d) = f.delay().numer_denom_ms();
+                let ms = if d == 0 { 100 } else { (n / d).max(20) };
+                let b = crate::thumbnails::to_bgra(&crate::thumbnails::fit(f.into_buffer(), max_side));
+                bytes = bytes.saturating_add(b.data.len());
+                anyhow::ensure!(bytes <= MAX_GIF_BYTES, "this animation is too large to show");
+                out.push((b, ms));
+            }
+            Ok(if out.len() < 2 { None } else { Some(out) })
         }
+
+        pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            let img = crate::thumbnails::open_oriented(path)?;
+            let (width, height) = img.dimensions();
+            let frames = match animated_gif(path, max_side)? {
+                Some(f) => f,
+                None => vec![(crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side)), 0)],
+            };
+            Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height })
+        }
+        pub fn decode_picture(path: &Path, max_side: u32) -> anyhow::Result<Decoded> { decode_full(path, max_side) }
         pub fn decode_raw_detail(
             _path: &Path,
             _max_side: u32,
@@ -2800,25 +3143,223 @@ pub mod look {
         use crate::thumbs::Bgra;
 
         pub const MAX_WIDTH: u32 = 4096;
+        /// No page is rasterised taller than this, however tall the page (a 4096-wide strip of a poster page
+        /// would otherwise be hundreds of megabytes).
+        pub const MAX_HEIGHT: u32 = 8192;
+        /// A poppler tool that has not finished by now is killed.
+        const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
         #[derive(Debug, PartialEq, Eq)]
         pub enum PdfError { Password, Unreadable }
         impl std::fmt::Display for PdfError {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("PDF password error")
+                f.write_str(match self { PdfError::Password => "PDF password error", PdfError::Unreadable => "PDF cannot be read" })
             }
         }
         impl std::error::Error for PdfError {}
 
-        pub struct Pdf;
-        impl Pdf {
-            pub fn open(_path: &Path, _password: Option<&str>) -> anyhow::Result<Pdf> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+        /// A PDF read through poppler's `pdfinfo` and `pdftoppm` (no library is linked in); without them
+        /// `open` fails with a message that says what to install, and the viewer shows it. One `pdfinfo` per
+        /// document reads the page count and every page's size. Passwords are not supported: poppler only takes
+        /// one on the command line, where every user of the machine could read it.
+        pub struct Pdf {
+            path: std::path::PathBuf,
+            sizes: Vec<Option<(f32, f32)>>,
+        }
+
+        fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                if let Some(mut r) = r {
+                    let _ = r.read_to_end(&mut v);
+                }
+                v
+            })
+        }
+
+        /// Runs a tool to its end, or kills it after [`TOOL_TIMEOUT`].
+        fn run(c: std::process::Command) -> anyhow::Result<std::process::Output> {
+            run_for(c, TOOL_TIMEOUT)
+        }
+
+        fn run_for(mut c: std::process::Command, limit: std::time::Duration) -> anyhow::Result<std::process::Output> {
+            let program = c.get_program().to_string_lossy().into_owned();
+            c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let mut child = c.spawn().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    anyhow::anyhow!("PDF preview needs poppler-utils (pdfinfo, pdftoppm) installed")
+                } else {
+                    anyhow::Error::from(e)
+                }
+            })?;
+            let (so, se) = (drain(child.stdout.take()), drain(child.stderr.take()));
+            let start = std::time::Instant::now();
+            let status = loop {
+                if let Some(s) = child.try_wait()? {
+                    break s;
+                }
+                if start.elapsed() > limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("{program} took too long and was stopped");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            Ok(std::process::Output { status, stdout: so.join().unwrap_or_default(), stderr: se.join().unwrap_or_default() })
+        }
+
+        fn parse_pages(info: &str) -> Option<u32> {
+            info.lines().find_map(|l| l.strip_prefix("Pages:")).and_then(|v| v.trim().parse().ok())
+        }
+
+        fn parse_size_after(rest: &str) -> Option<(f32, f32)> {
+            let mut it = rest.split(" x ");
+            let w = it.next()?.trim().parse().ok()?;
+            let h = it.next()?.trim().split_whitespace().next()?.parse().ok()?;
+            Some((w, h))
+        }
+
+        fn parse_page_size(info: &str) -> Option<(f32, f32)> {
+            parse_size_after(info.lines().find(|l| l.starts_with("Page") && l.contains("size:"))?.split("size:").nth(1)?)
+        }
+
+        /// Every `Page   N size: W x H pts` line of a `pdfinfo -f 1 -l <last>` listing, by page.
+        fn parse_all_sizes(info: &str, pages: u32) -> Vec<Option<(f32, f32)>> {
+            let mut v = vec![None; pages as usize];
+            for l in info.lines().filter(|l| l.starts_with("Page") && l.contains("size:")) {
+                let n = l.strip_prefix("Page").and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok());
+                if let (Some(n), Some(sz)) = (n, l.split("size:").nth(1).and_then(parse_size_after)) {
+                    if (1..=v.len()).contains(&n) {
+                        v[n - 1] = Some(sz);
+                    }
+                }
             }
-            pub fn page_count(&self) -> u32 { 0 }
-            pub fn page_size(&self, _index: u32) -> anyhow::Result<(f32, f32)> { Ok((0.0, 0.0)) }
-            pub fn render(&self, _index: u32, _width: u32) -> anyhow::Result<Bgra> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+            v
+        }
+
+        /// A private scratch folder, made with `create_dir` (so an existing or planted one is an error, never
+        /// reused) and removed when dropped.
+        struct Scratch(std::path::PathBuf);
+        impl Scratch {
+            fn new() -> std::io::Result<Scratch> {
+                use std::os::unix::fs::DirBuilderExt;
+                for _ in 0..20 {
+                    let p = std::env::temp_dir().join(format!("rf-pdf-{}-{}", std::process::id(), crate::thumbnails::rand_hex()));
+                    match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+                        Ok(()) => return Ok(Scratch(p)),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(std::io::Error::other("cannot make a scratch folder"))
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        impl Pdf {
+            pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
+                if password.is_some() {
+                    return Err(anyhow::Error::from(PdfError::Unreadable)
+                        .context("PDF passwords are not supported on Linux (poppler only takes them on the command line)"));
+                }
+                // absolute, so a name that starts with '-' is never read as an option
+                let path = std::fs::canonicalize(path)?;
+                let mut c = std::process::Command::new("pdfinfo");
+                c.args(["-f", "1", "-l", "100000"]).arg(&path);
+                let out = run(c)?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    if err.contains("ncorrect password") {
+                        return Err(anyhow::Error::from(PdfError::Password).context("this PDF requires a password"));
+                    }
+                    return Err(anyhow::Error::from(PdfError::Unreadable).context(err.trim().to_string()));
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                let pages = parse_pages(&text).ok_or(PdfError::Unreadable)?;
+                Ok(Pdf { sizes: parse_all_sizes(&text, pages), path })
+            }
+            pub fn page_count(&self) -> u32 { self.sizes.len() as u32 }
+            pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
+                self.sizes.get(index as usize).copied().flatten().ok_or_else(|| anyhow::anyhow!("page {} has no size", index + 1))
+            }
+            pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
+                let mut width = width.clamp(1, MAX_WIDTH);
+                if let Ok((pw, ph)) = self.page_size(index) {
+                    let height = width as f64 * f64::from(ph) / f64::from(pw.max(1.0));
+                    if height > f64::from(MAX_HEIGHT) {
+                        width = ((f64::from(width) * f64::from(MAX_HEIGHT) / height) as u32).max(1);
+                    }
+                }
+                let n = (index + 1).to_string();
+                let dir = Scratch::new()?;
+                let root = dir.0.join("page");
+                let mut c = std::process::Command::new("pdftoppm");
+                c.args(["-f", &n, "-l", &n, "-png", "-singlefile", "-scale-to-x", &width.to_string(), "-scale-to-y", "-1"]).arg(&self.path).arg(&root);
+                let out = run(c)?;
+                anyhow::ensure!(out.status.success(), "pdftoppm: {}", String::from_utf8_lossy(&out.stderr).trim());
+                let img = image::open(root.with_extension("png"))?.into_rgba8();
+                Ok(crate::thumbnails::to_bgra(&img))
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn parses_pdfinfo_output() {
+                assert_eq!(parse_pages("Title: x\nPages:           19\nEncrypted: no"), Some(19));
+                assert_eq!(parse_page_size("Page    1 size:  609.714 x 789.041 pts\nPage 1 rot: 0"), Some((609.714, 789.041)));
+                assert_eq!(parse_page_size("Page    1 size:  595 x 842 pts (A4)"), Some((595.0, 842.0)));
+            }
+
+            #[test]
+            fn parses_every_page_size_from_one_listing() {
+                let v = parse_all_sizes("Pages: 2\nPage    1 size: 595 x 842 pts (A4)\nPage    2 size: 100.5 x 200 pts\n", 2);
+                assert_eq!(v, vec![Some((595.0, 842.0)), Some((100.5, 200.0))]);
+            }
+
+            #[test]
+            fn scratch_folders_are_unique_private_and_removed_on_drop() {
+                use std::os::unix::fs::PermissionsExt;
+                let (a, b) = (Scratch::new().unwrap(), Scratch::new().unwrap());
+                assert_ne!(a.0, b.0);
+                assert_eq!(std::fs::metadata(&a.0).unwrap().permissions().mode() & 0o777, 0o700);
+                let p = a.0.clone();
+                drop(a);
+                assert!(!p.exists());
+            }
+
+            #[test]
+            fn a_tool_that_hangs_is_killed_and_a_password_is_refused() {
+                let mut c = std::process::Command::new("sleep");
+                c.arg("30");
+                let t = std::time::Instant::now();
+                let e = run_for(c, std::time::Duration::from_millis(200)).unwrap_err();
+                assert!(e.to_string().contains("too long") && t.elapsed().as_secs() < 5);
+                assert!(Pdf::open(Path::new("/nonexistent.pdf"), Some("x")).is_err());
+                let e = Pdf::open(Path::new("/nonexistent.pdf"), Some("x")).err().unwrap();
+                assert!(format!("{e:#}").contains("passwords are not supported"));
+            }
+
+            #[test]
+            fn opens_and_renders_a_pdf_when_poppler_is_installed() {
+                let f = Path::new("/usr/share/doc/shared-mime-info/shared-mime-info-spec.pdf");
+                if !f.exists() || std::process::Command::new("pdftoppm").arg("-v").output().is_err() {
+                    return;
+                }
+                let pdf = Pdf::open(f, None).unwrap();
+                assert!(pdf.page_count() > 1);
+                let (w, h) = pdf.page_size(0).unwrap();
+                assert!(w > 0.0 && h > w);
+                let img = pdf.render(0, 300).unwrap();
+                assert_eq!(img.width, 300);
+                assert!(img.height > 300);
+                assert!(Pdf::open(Path::new("/nonexistent.pdf"), None).is_err());
             }
         }
     }
@@ -3060,20 +3601,132 @@ pub mod recycle {
         pub fn new(_paths: &[String]) -> Self { Self }
     }
     impl crate::organize::Recycler for ShellBin {
-        fn can_recycle(&self, _path: &Path) -> bool { false }
-        fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-            anyhow::bail!("trash not implemented on Linux yet")
+        fn can_recycle(&self, path: &Path) -> bool {
+            let Some(trash) = rf_core::freedesktop_trash::Trash::from_env() else { return false };
+            !path.starts_with(trash.root())
+        }
+        fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+            let trash = rf_core::freedesktop_trash::Trash::from_env()
+                .ok_or_else(|| anyhow::anyhow!("cannot determine home trash directory"))?;
+            let mut moved = Vec::new();
+            for (orig, res) in trash.trash(paths) {
+                match res {
+                    Ok(dest) => moved.push((orig, dest)),
+                    Err(e) => return Err(anyhow::anyhow!("{}: {e}", orig.display())),
+                }
+            }
+            Ok(moved)
         }
     }
     impl rf_core::recycle_bin::BinBackend for ShellBin {
-        fn list_keys(&self) -> anyhow::Result<Vec<String>> { Ok(Vec::new()) }
-        fn delete_keys(&self, _keys: &[String]) -> anyhow::Result<()> { Ok(()) }
+        fn list_keys(&self) -> anyhow::Result<Vec<String>> { list_keys_only() }
+        fn delete_keys(&self, keys: &[String]) -> anyhow::Result<()> { delete_by_keys(keys) }
     }
 
-    pub fn attribute_survey() -> anyhow::Result<(usize, usize, usize, usize, usize)> { Ok((0, 0, 0, 0, 0)) }
-    pub fn list_keys_only() -> anyhow::Result<Vec<String>> { Ok(Vec::new()) }
-    pub fn list() -> anyhow::Result<Vec<RecycleItem>> { Ok(Vec::new()) }
-    pub fn restore(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
+    fn to_recycle_item(item: rf_core::freedesktop_trash::TrashItem) -> RecycleItem {
+        let original_location = item.original_location();
+        let parsing_path = item.trashed_path.to_string_lossy().into_owned();
+        RecycleItem {
+            name: item.name,
+            original_location,
+            deleted_ms: item.deleted_ms,
+            size: item.size,
+            parsing_path,
+            is_dir: item.is_dir,
+        }
+    }
+
+    fn home_trash() -> anyhow::Result<rf_core::freedesktop_trash::Trash> {
+        rf_core::freedesktop_trash::Trash::from_env()
+            .ok_or_else(|| anyhow::anyhow!("cannot determine home trash directory"))
+    }
+
+    fn list_in(trash: &rf_core::freedesktop_trash::Trash) -> anyhow::Result<Vec<RecycleItem>> {
+        Ok(trash.list()?.into_iter().map(to_recycle_item).collect())
+    }
+
+    fn restore_in(trash: &rf_core::freedesktop_trash::Trash, items: &[RecycleItem]) -> anyhow::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let listed = trash.list()?;
+        let mut targets = Vec::with_capacity(items.len());
+        for item in items {
+            let key = Path::new(&item.parsing_path);
+            if let Some(found) = listed.iter().find(|t| t.trashed_path == key) {
+                targets.push(found.clone());
+            } else {
+                targets.push(rf_core::freedesktop_trash::TrashItem {
+                    name: item.name.clone(),
+                    original_path: PathBuf::from(&item.original_location).join(&item.name),
+                    deletion_date: String::new(),
+                    deleted_ms: item.deleted_ms,
+                    size: item.size,
+                    trashed_path: key.to_path_buf(),
+                    is_dir: item.is_dir,
+                });
+            }
+        }
+        for (item, res) in trash.restore(&targets) {
+            if let Err(e) = res {
+                anyhow::bail!("restore {}: {e}", item.original_path.display());
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_by_keys_in(trash: &rf_core::freedesktop_trash::Trash, keys: &[String]) -> anyhow::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let listed = trash.list()?;
+        let targets: Vec<_> = listed
+            .into_iter()
+            .filter(|t| keys.iter().any(|k| Path::new(k) == t.trashed_path))
+            .collect();
+        trash.delete(&targets)?;
+        Ok(())
+    }
+
+    fn info_in(trash: &rf_core::freedesktop_trash::Trash) -> anyhow::Result<(u64, u64)> {
+        let items = trash.list()?;
+        let count = items.len() as u64;
+        let bytes = items.iter().map(|i| i.size).sum();
+        Ok((count, bytes))
+    }
+
+    fn load_records_in(
+        trash: &rf_core::freedesktop_trash::Trash,
+        batch: usize,
+        cancel: &dyn Fn() -> bool,
+        on_batch: &mut dyn FnMut(Vec<RecycleItem>),
+    ) -> anyhow::Result<Listing> {
+        let items = list_in(trash)?;
+        let chunk_size = batch.max(1);
+        for chunk in items.chunks(chunk_size) {
+            if cancel() {
+                break;
+            }
+            on_batch(chunk.to_vec());
+        }
+        Ok(Listing::default())
+    }
+
+    pub fn attribute_survey() -> anyhow::Result<(usize, usize, usize, usize, usize)> {
+        let count = list().map(|v| v.len()).unwrap_or(0);
+        Ok((count, 0, 0, 0, 0))
+    }
+    pub fn list_keys_only() -> anyhow::Result<Vec<String>> {
+        Ok(list()?.into_iter().map(|i| i.parsing_path).collect())
+    }
+    pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
+        let trash = home_trash()?;
+        list_in(&trash)
+    }
+    pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
+        let trash = home_trash()?;
+        restore_in(&trash, items)
+    }
 
     /// Puts back what a delete moved to the trash (the undo of a delete): each pair is (where it
     /// was, where the trash keeps it now). A file whose old place is taken again is left in the
@@ -3126,22 +3779,55 @@ pub mod recycle {
     }
 
     pub fn cut(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
-    pub fn in_bin(_path: &Path) -> bool { false }
-    pub fn delete_by_keys(_keys: &[String]) -> anyhow::Result<()> { Ok(()) }
-    pub fn empty(_confirm: bool) -> anyhow::Result<()> { Ok(()) }
-    pub fn info() -> anyhow::Result<(u64, u64)> { Ok((0, 0)) }
+    pub fn in_bin(path: &Path) -> bool {
+        rf_core::freedesktop_trash::Trash::from_env().is_some_and(|t| path.starts_with(t.files_dir()))
+    }
+    pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
+        let trash = home_trash()?;
+        delete_by_keys_in(&trash, keys)
+    }
+    /// `confirm == true` asks the backend to ask the user (Windows shows its own question); there is no such
+    /// question here, so that call is refused instead of deleting without anyone being asked. The interface's
+    /// own callers ask first and pass `false`.
+    pub fn empty(confirm: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(!confirm, "emptying the trash needs a confirmation this backend cannot show");
+        let trash = home_trash()?;
+        trash.empty()?;
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn empty_that_wants_a_confirmation_does_nothing_and_errors() {
+        assert!(empty(true).is_err());
+    }
+    pub fn info() -> anyhow::Result<(u64, u64)> {
+        let trash = home_trash()?;
+        info_in(&trash)
+    }
     /// Read-error counts of a [`load_records`] pass.
     #[derive(Debug, Default)]
     pub struct Listing {
         pub skipped: usize,
         pub errors: usize,
     }
-    pub fn items_by_keys(_keys: &[String]) -> anyhow::Result<Vec<RecycleItem>> { Ok(Vec::new()) }
-    pub fn load_records(_batch: usize, _cancel: &dyn Fn() -> bool, _on_batch: &mut dyn FnMut(Vec<RecycleItem>)) -> anyhow::Result<Listing> {
-        Ok(Listing::default())
+    pub fn items_by_keys(keys: &[String]) -> anyhow::Result<Vec<RecycleItem>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = list()?;
+        Ok(all.into_iter().filter(|i| keys.iter().any(|k| k == &i.parsing_path)).collect())
     }
-    pub fn is_full() -> Option<bool> { None }
-    pub fn latest_item() -> anyhow::Result<Option<RecycleItem>> { Ok(None) }
+    pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<RecycleItem>)) -> anyhow::Result<Listing> {
+        let trash = home_trash()?;
+        load_records_in(&trash, batch, cancel, on_batch)
+    }
+    pub fn is_full() -> Option<bool> {
+        let trash = rf_core::freedesktop_trash::Trash::from_env()?;
+        Some(!trash.list().ok()?.is_empty())
+    }
+    pub fn latest_item() -> anyhow::Result<Option<RecycleItem>> {
+        Ok(list()?.into_iter().next())
+    }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _keys: &[String]) -> anyhow::Result<crate::dnd::DropEffect> {
         Ok(crate::dnd::DropEffect(0))
     }
@@ -3197,16 +3883,290 @@ pub mod recycle {
             assert_eq!((r.done, r.gone, r.taken.len()), (0, 1, 0));
             let _ = std::fs::remove_dir_all(&d);
         }
+
+        #[test]
+        fn list_restore_delete_info_and_empty_work_via_freedesktop_trash() {
+            let d = scratch("full-cycle");
+            let trash = rf_core::freedesktop_trash::Trash::new(d.join("Trash"));
+            let a = d.join("alpha.txt");
+            let b = d.join("beta.txt");
+            std::fs::write(&a, b"aaaa").unwrap();
+            std::fs::write(&b, b"bbbbbb").unwrap();
+            trash.trash(&[a.clone(), b.clone()]).into_iter().for_each(|(_, r)| {
+                r.unwrap();
+            });
+
+            let listed = list_in(&trash).unwrap();
+            assert_eq!(listed.len(), 2);
+            let (count, bytes) = info_in(&trash).unwrap();
+            assert_eq!((count, bytes), (2, 10));
+
+            let mut batched = Vec::new();
+            load_records_in(&trash, 1, &|| false, &mut |batch| batched.extend(batch)).unwrap();
+            assert_eq!(batched.len(), 2);
+
+            let alpha_item = listed.iter().find(|i| i.name == "alpha.txt").cloned().unwrap();
+            restore_in(&trash, &[alpha_item]).unwrap();
+            assert_eq!(std::fs::read(&a).unwrap(), b"aaaa");
+            assert_eq!(list_in(&trash).unwrap().len(), 1);
+
+            let beta_key = list_in(&trash).unwrap()[0].parsing_path.clone();
+            delete_by_keys_in(&trash, &[beta_key]).unwrap();
+            assert!(list_in(&trash).unwrap().is_empty());
+
+            std::fs::write(&b, b"ccc").unwrap();
+            trash.trash(std::slice::from_ref(&b)).pop().unwrap().1.unwrap();
+            assert_eq!(info_in(&trash).unwrap(), (1, 3));
+            trash.empty().unwrap();
+            assert_eq!(info_in(&trash).unwrap(), (0, 0));
+
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
 pub mod rotate {
     use std::path::Path;
 
-    pub fn can_rotate(_p: &Path) -> bool { false }
+    fn ext(p: &Path) -> String {
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default()
+    }
+
+    pub fn can_rotate(p: &Path) -> bool {
+        matches!(ext(p).as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp") && p.is_file()
+    }
     pub fn next_orientation(cur: u16, _clockwise: bool) -> u16 { cur }
-    pub fn rotate(_path: &Path, _clockwise: bool) -> anyhow::Result<()> {
-        anyhow::bail!("rotate not implemented on Linux yet")
+
+    /// Turns the picture a quarter and writes it back through a private temp file in the same folder (created
+    /// with `create_new`, so it never truncates or follows anything), then renames it over the real file (a
+    /// symlink is resolved first, so the link stays a link). The turn is baked into the pixels, so any EXIF
+    /// orientation is applied first. Permissions and modified time are kept. A JPEG is re-encoded (quality 95);
+    /// its EXIF (orientation reset to 1, the embedded thumbnail and pixel-size tags are left as they were) and
+    /// ICC profile segments are copied across. Read-only files are refused.
+    pub fn rotate(path: &Path, clockwise: bool) -> anyhow::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        anyhow::ensure!(can_rotate(path), "this file type cannot be rotated");
+        let real = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&real)?;
+        anyhow::ensure!(meta.is_file(), "this file type cannot be rotated");
+        anyhow::ensure!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o222 != 0, "the file is read-only");
+        let original = std::fs::read(&real)?;
+        let img = image::DynamicImage::ImageRgba8(crate::thumbnails::open_oriented(&real)?);
+        let img = if clockwise { img.rotate90() } else { img.rotate270() };
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        match ext(&real).as_str() {
+            "png" => img.write_to(&mut bytes, image::ImageFormat::Png)?,
+            "bmp" => img.write_to(&mut bytes, image::ImageFormat::Bmp)?,
+            _ => {
+                let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+                img.to_rgb8().write_with_encoder(enc)?;
+            }
+        }
+        let mut bytes = bytes.into_inner();
+        if !matches!(ext(&real).as_str(), "png" | "bmp") {
+            bytes = jpeg_keep_metadata(&original, bytes);
+        }
+        drop(original);
+        let name = real.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+        let (mut file, tmp) = (0..20)
+            .find_map(|_| {
+                let t = real.with_file_name(format!(".{name}.{}.rf-rotate.tmp", crate::thumbnails::rand_hex()));
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&t).ok().map(|f| (f, t))
+            })
+            .ok_or_else(|| anyhow::anyhow!("cannot create a temporary file next to the picture"))?;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(&bytes)?;
+            file.set_permissions(meta.permissions())?;
+            if let Ok(m) = meta.modified() {
+                file.set_modified(m)?;
+            }
+            file.sync_all()?;
+            std::fs::rename(&tmp, &real)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Copies the EXIF (APP1) and ICC (APP2) segments of `old` into the fresh JPEG `new`, with the EXIF
+    /// orientation set back to 1 because the pixels are already turned. Anything unparsable leaves `new` as is.
+    fn jpeg_keep_metadata(old: &[u8], new: Vec<u8>) -> Vec<u8> {
+        let segs = |d: &[u8]| -> Vec<(u8, usize, usize)> {
+            let mut v = Vec::new();
+            let mut i = 2;
+            while i + 4 <= d.len() && d[i] == 0xFF && (0xE0..=0xEF).contains(&d[i + 1]) {
+                let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+                if len < 2 || i + 2 + len > d.len() {
+                    break;
+                }
+                v.push((d[i + 1], i, i + 2 + len));
+                i += 2 + len;
+            }
+            v
+        };
+        if old.len() < 4 || old[..2] != [0xFF, 0xD8] || new.len() < 4 || new[..2] != [0xFF, 0xD8] {
+            return new;
+        }
+        let mut keep = Vec::new();
+        for (m, s, e) in segs(old) {
+            let body = &old[s + 4..e];
+            if m == 0xE1 && body.starts_with(b"Exif\0\0") {
+                let mut seg = old[s..e].to_vec();
+                reset_exif_orientation(&mut seg[10..]);
+                keep.extend_from_slice(&seg);
+            } else if m == 0xE2 && body.starts_with(b"ICC_PROFILE\0") {
+                keep.extend_from_slice(&old[s..e]);
+            }
+        }
+        if keep.is_empty() {
+            return new;
+        }
+        let at = segs(&new).into_iter().find(|(m, ..)| *m == 0xE0).map_or(2, |(_, _, e)| e);
+        let mut out = Vec::with_capacity(new.len() + keep.len());
+        out.extend_from_slice(&new[..at]);
+        out.extend_from_slice(&keep);
+        out.extend_from_slice(&new[at..]);
+        out
+    }
+
+    /// Sets the orientation tag (0x0112) of an EXIF TIFF block to 1, in place.
+    fn reset_exif_orientation(tiff: &mut [u8]) {
+        if tiff.len() < 8 {
+            return;
+        }
+        let le = match &tiff[..2] { b"II" => true, b"MM" => false, _ => return };
+        let r16 = |b: &[u8], o: usize| -> Option<u16> { let x = [*b.get(o)?, *b.get(o + 1)?]; Some(if le { u16::from_le_bytes(x) } else { u16::from_be_bytes(x) }) };
+        let r32 = |b: &[u8], o: usize| -> Option<u32> { let x = [*b.get(o)?, *b.get(o + 1)?, *b.get(o + 2)?, *b.get(o + 3)?]; Some(if le { u32::from_le_bytes(x) } else { u32::from_be_bytes(x) }) };
+        let Some(ifd) = r32(tiff, 4) else { return };
+        let ifd = ifd as usize;
+        let Some(n) = r16(tiff, ifd) else { return };
+        for k in 0..n as usize {
+            let e = ifd + 2 + k * 12;
+            if r16(tiff, e) == Some(0x0112) && e + 10 <= tiff.len() {
+                let one = if le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
+                tiff[e + 8..e + 10].copy_from_slice(&one);
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn rotates_png_and_jpeg_a_quarter_and_leaves_no_temp_file() {
+            let d = std::env::temp_dir().join(format!("rf-rot-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            for name in ["a.png", "a.jpg"] {
+                let p = d.join(name);
+                image::RgbImage::from_pixel(4, 2, image::Rgb([200, 10, 10])).save(&p).unwrap();
+                assert!(can_rotate(&p));
+                rotate(&p, true).unwrap();
+                assert_eq!(image::image_dimensions(&p).unwrap(), (2, 4));
+                rotate(&p, false).unwrap();
+                assert_eq!(image::image_dimensions(&p).unwrap(), (4, 2));
+            }
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+            assert!(!can_rotate(&d.join("missing.png")));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// A tiny JPEG with an Exif block (orientation 6) and an ICC segment spliced in after the JFIF header.
+        fn jpeg_with_exif_and_icc(p: &Path) {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90);
+            image::RgbImage::from_pixel(4, 2, image::Rgb([9, 9, 200])).write_with_encoder(enc).unwrap();
+            let j = buf.into_inner();
+            let mut tiff = b"MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+            tiff.extend_from_slice(b"");
+            let seg = |m: u8, body: &[u8]| { let mut v = vec![0xFF, m]; v.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes()); v.extend_from_slice(body); v };
+            let mut exif = b"Exif\0\0".to_vec();
+            exif.extend_from_slice(&tiff);
+            let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+            icc.extend_from_slice(b"FAKEPROFILE");
+            let at = 2 + 2 + u16::from_be_bytes([j[4], j[5]]) as usize;
+            assert_eq!(j[3], 0xE0);
+            let mut out = j[..at].to_vec();
+            out.extend(seg(0xE1, &exif));
+            out.extend(seg(0xE2, &icc));
+            out.extend_from_slice(&j[at..]);
+            std::fs::write(p, out).unwrap();
+        }
+
+        #[test]
+        fn rotate_is_safe_for_links_modes_times_and_metadata() {
+            use std::os::unix::fs::PermissionsExt;
+            let d = std::env::temp_dir().join(format!("rf-rot2-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let real = d.join("real.jpg");
+            jpeg_with_exif_and_icc(&real);
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400 * 30);
+            std::fs::File::options().write(true).open(&real).unwrap().set_modified(old).unwrap();
+            let link = d.join("link.jpg");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            // a stale predictable temp name must not be touched
+            std::fs::write(d.join(".real.jpg.rf-rotate.tmp"), b"keep").unwrap();
+            rotate(&link, true).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "link was replaced by a file");
+            assert_eq!(std::fs::read(d.join(".real.jpg.rf-rotate.tmp")).unwrap(), b"keep");
+            let m = std::fs::metadata(&real).unwrap();
+            assert_eq!(m.permissions().mode() & 0o777, 0o640);
+            assert_eq!(m.modified().unwrap(), old);
+            let out = std::fs::read(&real).unwrap();
+            assert!(out.windows(11).any(|w| w == b"FAKEPROFILE"), "ICC lost");
+            let ex = out.windows(6).position(|w| w == b"Exif\0\0").expect("EXIF lost");
+            assert_eq!(&out[ex + 6 + 18..ex + 6 + 20], &[0, 1], "orientation not reset");
+            // 4x2 turned once by EXIF (6 = rotate 90) then once more by us: 4x2 again
+            assert_eq!(image::image_dimensions(&real).unwrap(), (4, 2));
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+            // read-only: refused, untouched
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let before = std::fs::read(&real).unwrap();
+            assert!(rotate(&real, true).is_err());
+            assert_eq!(std::fs::read(&real).unwrap(), before);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn decode_full_reads_formats_fits_and_reports_size() {
+            let d = std::env::temp_dir().join(format!("rf-dec-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            for name in ["a.png", "a.jpg", "a.bmp", "a.gif", "a.webp", "a.tiff", "a.ico"] {
+                let p = d.join(name);
+                let (w, h) = if name == "a.ico" { (32, 16) } else { (40, 20) };
+                let px = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([1, 2, 3, 255])));
+                let px = if name == "a.jpg" { image::DynamicImage::ImageRgb8(px.to_rgb8()) } else { px };
+                px.save(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let r = crate::platform::look::decode::decode_full(&p, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!((r.width, r.height), (w, h), "{name}");
+                assert_eq!(crate::platform::look::decode::dimensions(&p), Some((w, h)), "{name}");
+                let small = crate::platform::look::decode::decode_full(&p, 10).unwrap();
+                assert_eq!(small.frames[0].0.width, 10, "{name}");
+            }
+            assert!(crate::platform::look::decode::decode_full(&d.join("nope.png"), 0).is_err());
+            // a picture past the size cap is refused with an error, not decoded
+            let wide = d.join("wide.png");
+            image::GrayImage::from_pixel(17000, 1, image::Luma([1])).save(&wide).unwrap();
+            assert!(crate::platform::look::decode::decode_full(&wide, 0).is_err());
+            assert_eq!(crate::platform::look::decode::dimensions(&wide), None);
+            // an animation with too many frames is refused
+            let gif = d.join("many.gif");
+            {
+                let mut enc = image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif).unwrap());
+                for _ in 0..301 {
+                    enc.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])))).unwrap();
+                }
+            }
+            let e = crate::platform::look::decode::decode_full(&gif, 0).err().expect("must refuse");
+            assert!(e.to_string().contains("frames"), "{e}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
@@ -4060,4 +5020,99 @@ pub mod window {
     pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
     pub fn raise_no_activate(_hwnd: isize) {}
     pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::fileops;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rf-linux-rename-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn rename_file_spaces_accents_case_extension_and_undo() {
+        let d = scratch("cases");
+        let orig = d.join("nota.txt");
+        std::fs::write(&orig, b"contenido").unwrap();
+
+        // Plain rename with spaces and accents
+        assert!(fileops::rename(&orig, "Mi archivo áéíóú ñ.txt").unwrap());
+        let accented = d.join("Mi archivo áéíóú ñ.txt");
+        assert!(!orig.exists());
+        assert_eq!(std::fs::read(&accented).unwrap(), b"contenido");
+
+        // Extension-only change
+        assert!(fileops::rename(&accented, "Mi archivo áéíóú ñ.md").unwrap());
+        let md = d.join("Mi archivo áéíóú ñ.md");
+        assert!(!accented.exists());
+        assert_eq!(std::fs::read(&md).unwrap(), b"contenido");
+
+        // Case-only change
+        assert!(fileops::rename(&md, "MI ARCHIVO ÁÉÍÓÚ Ñ.MD").unwrap());
+        let upper = d.join("MI ARCHIVO ÁÉÍÓÚ Ñ.MD");
+        assert!(!md.exists());
+        assert_eq!(std::fs::read(&upper).unwrap(), b"contenido");
+
+        // Undo back to original name (same path as Ctrl+Z in undo.rs)
+        assert!(fileops::rename(&upper, "nota.txt").unwrap());
+        assert!(!upper.exists());
+        assert_eq!(std::fs::read(&orig).unwrap(), b"contenido");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_folder_preserves_contents() {
+        let d = scratch("dir");
+        let old_dir = d.join("carpeta vieja");
+        std::fs::create_dir(&old_dir).unwrap();
+        std::fs::write(old_dir.join("dentro.txt"), b"ok").unwrap();
+
+        assert!(fileops::rename(&old_dir, "carpeta nueva").unwrap());
+        let new_dir = d.join("carpeta nueva");
+        assert!(!old_dir.exists());
+        assert!(new_dir.is_dir());
+        assert_eq!(std::fs::read(new_dir.join("dentro.txt")).unwrap(), b"ok");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_refuses_existing_target_and_invalid_names() {
+        let d = scratch("errors");
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        let broken = d.join("roto");
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        std::os::unix::fs::symlink(d.join("no-existe"), &broken).unwrap();
+
+        assert!(fileops::rename(&a, "b.txt").is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+        assert_eq!(std::fs::read(&b).unwrap(), b"B");
+
+        // On case-sensitive filesystems, renaming "a.txt" onto an existing "A.txt" must fail without overwriting.
+        let upper_a = d.join("A.txt");
+        if std::fs::OpenOptions::new().write(true).create_new(true).open(&upper_a).is_ok() {
+            std::fs::write(&upper_a, b"UPPER").unwrap();
+            assert!(fileops::rename(&a, "A.txt").is_err());
+            assert_eq!(std::fs::read(&a).unwrap(), b"A");
+            assert_eq!(std::fs::read(&upper_a).unwrap(), b"UPPER");
+        }
+
+        assert!(fileops::rename(&a, "roto").is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+
+        for bad in ["", ".", "..", "sub/name.txt", "a\0b"] {
+            assert!(fileops::rename(&a, bad).is_err(), "should reject {bad:?}");
+        }
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
