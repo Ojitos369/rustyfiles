@@ -373,18 +373,24 @@ fn publish(formats: &[&str]) {
 // ---------------------------------------------------------------------------------------------------------------------
 
 struct Job {
-    deadline: Instant,
+    /// `None`: runs however late it gets (state changes that must not be lost, unlike an answer nobody waits for).
+    deadline: Option<Instant>,
     run: Box<dyn FnOnce(&mut Worker) + Send>,
 }
 
 impl Job {
     fn new(deadline: Instant, f: impl FnOnce(&mut Worker) + Send + 'static) -> Self {
-        Self { deadline, run: Box::new(f) }
+        Self { deadline: Some(deadline), run: Box::new(f) }
+    }
+
+    /// A job that never expires.
+    fn always(f: impl FnOnce(&mut Worker) + Send + 'static) -> Self {
+        Self { deadline: None, run: Box::new(f) }
     }
 
     /// Runs the job only if its caller has not already timed out waiting for it.
     fn run_if_fresh(self, w: &mut Worker) {
-        if Instant::now() < self.deadline {
+        if self.deadline.is_none_or(|d| Instant::now() < d) {
             (self.run)(w);
         }
     }
@@ -569,7 +575,7 @@ impl Worker {
             anyhow::ensure!(x.conn.get_selection_owner(x.atoms.CLIPBOARD)?.reply()?.owner == x.win, "could not take the clipboard");
             x.owned_since = t;
         } else {
-            wl::set(&ours);
+            wl::set(&ours)?;
         }
         publish(&ours.formats());
         self.ours = Some(ours);
@@ -616,7 +622,7 @@ impl Worker {
         if self.x.is_none() {
             // (through gpui's clipboard our own content is ours until another program copies: reading it back through
             // the pipe would wait on the UI thread, which may be the one waiting here)
-            if self.ours.is_some() && wl::bridged() {
+            if self.ours.is_some() && wl::bridged() && !wl::ours_stale() {
                 return self.ours_files();
             }
             return self.get_files_no_x(wl::formats(), wl::read);
@@ -650,7 +656,7 @@ impl Worker {
             _ => ContentSource::Formats(Vec::new()),
         };
         if self.x.is_none() {
-            if self.ours.is_some() && wl::bridged() {
+            if self.ours.is_some() && wl::bridged() && !wl::ours_stale() {
                 return ours_png(self);
             }
             return match wl::formats() {
@@ -908,6 +914,20 @@ mod wl {
         out
     }
 
+    /// Set when another program took the clipboard after us; cleared by our next copy.
+    static OURS_STALE: AtomicBool = AtomicBool::new(false);
+    /// Until when the next empty selection is the echo of our own `clear`.
+    static OWN_CLEAR: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    pub(super) fn ours_stale() -> bool {
+        OURS_STALE.load(Ordering::SeqCst)
+    }
+
+    /// Whether an empty selection arriving at `now` is the echo of our own clear (consumes the expectation).
+    pub(super) fn swallow_own_clear(slot: &mut Option<Instant>, now: Instant) -> bool {
+        slot.take().is_some_and(|until| now < until)
+    }
+
     /// Hears of every change of the clipboard (on gpui's thread: only atomics and a message to the clipboard thread).
     pub(super) fn watch(events: Sender<Msg>) {
         let events = std::sync::Mutex::new(events);
@@ -915,10 +935,17 @@ mod wl {
             if types.iter().any(|t| t == marker()) {
                 return;
             }
+            // the empty selection that our own `clear` causes was already counted by it (as `our_change` on X11)
+            if types.is_empty() && swallow_own_clear(&mut OWN_CLEAR.lock().unwrap_or_else(|e| e.into_inner()), Instant::now()) {
+                return;
+            }
+            // from here on what we hold is not the clipboard any more, even before the clipboard thread hears of it
+            OURS_STALE.store(true, Ordering::SeqCst);
             publish(&known(types));
             bump();
             if let Ok(tx) = events.lock() {
-                let _ = tx.send(Msg::Job(Job::new(Instant::now() + LIMIT, |w| w.ours = None)));
+                // never expires: a late `ours = None` would keep serving files another program has already replaced
+                let _ = tx.send(Msg::Job(Job::always(|w| w.ours = None)));
             }
         });
     }
@@ -1060,12 +1087,15 @@ mod wl {
         let _ = child.wait();
     }
 
-    pub(super) fn set(ours: &Ours) {
-        if bridge::available() && bridge::set_selection(offers(ours), LIMIT / 2) {
-            return;
+    pub(super) fn set(ours: &Ours) -> anyhow::Result<()> {
+        if bridge::available() {
+            // no `wl-copy` after a refusal: the request may still be applied late, and two owners would race
+            anyhow::ensure!(bridge::set_selection(offers(ours), LIMIT / 2), "the compositor did not take the clipboard");
+            OURS_STALE.store(false, Ordering::SeqCst);
+            return Ok(());
         }
         if !crate::on_path("wl-copy") {
-            return;
+            return Ok(());
         }
         let format = match ours {
             Ours::Files(_, Transfer::Move) => GNOME,
@@ -1075,10 +1105,15 @@ mod wl {
         if let Some(data) = ours.data(format) {
             copy(&["--type", format], &data);
         }
+        Ok(())
     }
 
     pub(super) fn clear() {
-        if bridge::available() && bridge::set_selection(Vec::new(), LIMIT / 2) {
+        if bridge::available() {
+            *OWN_CLEAR.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + LIMIT / 2);
+            if !bridge::set_selection(Vec::new(), LIMIT / 2) {
+                *OWN_CLEAR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             return;
         }
         if crate::on_path("wl-copy") {
@@ -1237,6 +1272,27 @@ mod tests {
         });
         fresh.run_if_fresh(&mut w);
         assert_eq!(w.ours_files(), None);
+    }
+
+    #[test]
+    fn a_job_that_never_expires_runs_even_when_late() {
+        let (_tx, rx) = mpsc::channel();
+        let mut w = Worker { rx, later: Vec::new(), x: None, ours: Some(Ours::Files(vec![PathBuf::from("/a")], Transfer::Copy)), stale: false };
+        std::thread::sleep(Duration::from_millis(5));
+        Job::always(|w| w.ours = None).run_if_fresh(&mut w);
+        assert_eq!(w.ours_files(), None);
+    }
+
+    #[test]
+    fn the_echo_of_our_own_clear_is_swallowed_once_and_only_while_fresh() {
+        let now = Instant::now();
+        let mut slot = Some(now + Duration::from_secs(1));
+        assert!(wl::swallow_own_clear(&mut slot, now));
+        assert!(!wl::swallow_own_clear(&mut slot, now), "a second empty selection is another program's");
+        let mut late = Some(now + Duration::from_secs(1));
+        assert!(!wl::swallow_own_clear(&mut late, now + Duration::from_secs(2)));
+        assert!(late.is_none(), "an expired expectation is dropped");
+        assert!(!wl::swallow_own_clear(&mut None, now));
     }
 
     #[test]

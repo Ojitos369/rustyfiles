@@ -750,12 +750,31 @@ fn copy_picture(window: &Window, cx: &mut App) {
     // drawn off the UI thread: the first drawing also reads the system's fonts, which took long enough to freeze the window
     cx.spawn(async move |cx| {
         let pic = cx.background_executor().spawn(async move { rf_win::bench::render_card(&svg, 1.0, crate::brand::FONTS) }).await;
+        // off Windows the clipboard thread may need this UI thread's event loop (Wayland): never wait for it inside `update`
+        #[cfg(not(windows))]
+        let (pic, copied) = match pic {
+            Ok(pic) => {
+                let owner = owner.map(crate::win_ext::hwnd);
+                let (pic, ok) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ok = owner.is_some_and(|h| rf_win::clipboard::set_image(h, pic.width, pic.height, &pic.rgba, &pic.png).is_ok());
+                        (pic, ok)
+                    })
+                    .await;
+                (Ok(pic), ok)
+            }
+            Err(e) => (Err(e), false),
+        };
         let _ = cx.update(|cx| match pic {
             Ok(pic) => {
                 // also kept as a file next to the results, for attaching
                 let path = crate::bench::bench_dir().join("rustyfiles-speed-test.png");
                 let _ = std::fs::write(&path, &pic.png);
+                #[cfg(windows)]
                 let ok = owner.is_some_and(|h| rf_win::clipboard::set_image(crate::win_ext::hwnd(h), pic.width, pic.height, &pic.rgba, &pic.png).is_ok());
+                #[cfg(not(windows))]
+                let ok = copied;
                 note(if ok { t!("Sonuç kartı panoya kopyalandı") } else { t!("Panoya kopyalanamadı") }, cx);
             }
             Err(e) => {
