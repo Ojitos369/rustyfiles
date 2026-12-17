@@ -2956,13 +2956,47 @@ pub mod look {
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
-        pub fn decode_full(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        /// Size as shown (EXIF turn applied), read from the header only.
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+            use image::ImageDecoder;
+            if !crate::thumbnails::decodable(path) {
+                return None;
+            }
+            let mut dec = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+            let (w, h) = dec.dimensions();
+            let turned = dec.orientation().map(|o| matches!(o,
+                image::metadata::Orientation::Rotate90 | image::metadata::Orientation::Rotate270
+                | image::metadata::Orientation::Rotate90FlipH | image::metadata::Orientation::Rotate270FlipH)).unwrap_or(false);
+            Some(if turned { (h, w) } else { (w, h) })
         }
-        pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+
+        fn animated_gif(path: &Path, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
+            use image::AnimationDecoder;
+            if path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() != Some("gif") {
+                return None;
+            }
+            let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+            let frames = image::codecs::gif::GifDecoder::new(file).ok()?.into_frames().collect_frames().ok()?;
+            if frames.len() < 2 {
+                return None;
+            }
+            Some(frames.into_iter().map(|f| {
+                let (n, d) = f.delay().numer_denom_ms();
+                let ms = if d == 0 { 100 } else { (n / d).max(20) };
+                (crate::thumbnails::to_bgra(&crate::thumbnails::fit(f.into_buffer(), max_side)), ms)
+            }).collect())
         }
+
+        pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            let img = crate::thumbnails::open_oriented(path)?;
+            let (width, height) = img.dimensions();
+            let frames = match animated_gif(path, max_side) {
+                Some(f) => f,
+                None => vec![(crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side)), 0)],
+            };
+            Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height })
+        }
+        pub fn decode_picture(path: &Path, max_side: u32) -> anyhow::Result<Decoded> { decode_full(path, max_side) }
         pub fn decode_raw_detail(
             _path: &Path,
             _max_side: u32,
@@ -3557,10 +3591,91 @@ pub mod recycle {
 pub mod rotate {
     use std::path::Path;
 
-    pub fn can_rotate(_p: &Path) -> bool { false }
+    fn ext(p: &Path) -> String {
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default()
+    }
+
+    pub fn can_rotate(p: &Path) -> bool {
+        matches!(ext(p).as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp") && p.is_file()
+    }
     pub fn next_orientation(cur: u16, _clockwise: bool) -> u16 { cur }
-    pub fn rotate(_path: &Path, _clockwise: bool) -> anyhow::Result<()> {
-        anyhow::bail!("rotate not implemented on Linux yet")
+
+    /// Turns the picture a quarter and writes it back through a temp file in the same folder (so a failure
+    /// never leaves a half-written picture). The turn is baked into the pixels, so any EXIF orientation is
+    /// applied first and the saved file has none; a JPEG is re-encoded (quality 95) and loses its EXIF block.
+    pub fn rotate(path: &Path, clockwise: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(can_rotate(path), "this file type cannot be rotated");
+        let img = image::DynamicImage::ImageRgba8(crate::thumbnails::open_oriented(path)?);
+        let img = if clockwise { img.rotate90() } else { img.rotate270() };
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+        let tmp = path.with_file_name(format!(".{name}.rf-rotate.tmp"));
+        let written = (|| -> anyhow::Result<()> {
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            match ext(path).as_str() {
+                "png" => img.write_to(&mut out, image::ImageFormat::Png)?,
+                "bmp" => img.write_to(&mut out, image::ImageFormat::Bmp)?,
+                _ => {
+                    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+                    img.to_rgb8().write_with_encoder(enc)?;
+                }
+            }
+            std::io::Write::flush(&mut out)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::Error::from(e)
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn rotates_png_and_jpeg_a_quarter_and_leaves_no_temp_file() {
+            let d = std::env::temp_dir().join(format!("rf-rot-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            for name in ["a.png", "a.jpg"] {
+                let p = d.join(name);
+                image::RgbImage::from_pixel(4, 2, image::Rgb([200, 10, 10])).save(&p).unwrap();
+                assert!(can_rotate(&p));
+                rotate(&p, true).unwrap();
+                assert_eq!(image::image_dimensions(&p).unwrap(), (2, 4));
+                rotate(&p, false).unwrap();
+                assert_eq!(image::image_dimensions(&p).unwrap(), (4, 2));
+            }
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+            assert!(!can_rotate(&d.join("missing.png")));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn decode_full_reads_formats_fits_and_reports_size() {
+            let d = std::env::temp_dir().join(format!("rf-dec-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            for name in ["a.png", "a.jpg", "a.bmp", "a.gif", "a.webp", "a.tiff", "a.ico"] {
+                let p = d.join(name);
+                let (w, h) = if name == "a.ico" { (32, 16) } else { (40, 20) };
+                let px = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([1, 2, 3, 255])));
+                let px = if name == "a.jpg" { image::DynamicImage::ImageRgb8(px.to_rgb8()) } else { px };
+                px.save(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let r = crate::platform::look::decode::decode_full(&p, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!((r.width, r.height), (w, h), "{name}");
+                assert_eq!(crate::platform::look::decode::dimensions(&p), Some((w, h)), "{name}");
+                let small = crate::platform::look::decode::decode_full(&p, 10).unwrap();
+                assert_eq!(small.frames[0].0.width, 10, "{name}");
+            }
+            assert!(crate::platform::look::decode::decode_full(&d.join("nope.png"), 0).is_err());
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
