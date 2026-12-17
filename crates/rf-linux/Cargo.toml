@@ -25,3 +25,5 @@ serde_json.workspace = true
 libc.workspace = true
 # (the version gpui's Linux backend already brings: the clipboard's files and drags out of the window speak X11 themselves)
 x11rb = { version = "0.13", features = ["xfixes", "xtest"] }
+# (already in the build through gpui-kit: on Wayland only gpui's own connection may drag and take the clipboard, see vendor/gpui-pre-linux/VENDORED.md)
+gpui-pre-linux = "=0.3.11"

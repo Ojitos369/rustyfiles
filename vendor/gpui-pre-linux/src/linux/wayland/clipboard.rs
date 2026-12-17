@@ -72,6 +72,10 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.push(mime_type)
     }
 
+    pub fn mime_types(&self) -> &[String] {
+        &self.mime_types
+    }
+
     fn has_mime_type(&self, mime_type: &str) -> bool {
         self.mime_types.iter().any(|t| t == mime_type)
     }
@@ -168,6 +172,10 @@ impl Clipboard {
     pub fn set_primary_offer(&mut self, data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>) {
         self.cached_primary_read = None;
         self.current_primary_offer = data_offer;
+    }
+
+    pub fn connection(&self) -> Connection {
+        self.connection.clone()
     }
 
     pub fn self_mime(&self) -> String {

@@ -390,6 +390,9 @@ pub(crate) struct WaylandClientState {
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
+    bridge_drag: Option<BridgeDrag>,
+    /// The clipboard rustyfiles put there through the bridge, served type by type.
+    bridge_selection: Option<(wl_data_source::WlDataSource, Vec<(String, Vec<u8>)>)>,
     click: ClickState,
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
@@ -516,6 +519,18 @@ where
 pub(crate) enum DataSourceKind {
     Clipboard,
     Drag,
+    /// rustyfiles' drag of files (`crate::wayland_bridge::start_drag`).
+    BridgeDrag,
+    /// rustyfiles' clipboard (`crate::wayland_bridge::set_selection`).
+    BridgeSelection,
+}
+
+/// A drag started through `crate::wayland_bridge`: its events go to the caller's thread, which writes the data.
+pub(crate) struct BridgeDrag {
+    source: wl_data_source::WlDataSource,
+    events: std::sync::mpsc::Sender<crate::wayland_bridge::SourceEvent>,
+    /// Some event came from the compositor, so the drag did start.
+    started: bool,
 }
 
 pub(crate) struct ExternalDrag {
@@ -710,6 +725,62 @@ impl WaylandClientStatePtr {
         true
     }
 
+    /// A request of `crate::wayland_bridge`, on the event loop.
+    fn handle_bridge_request(&self, request: crate::wayland_bridge::Request) {
+        use crate::wayland_bridge::{Request, SourceEvent};
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = client.borrow_mut();
+        let (Some(manager), Some(device)) = (
+            state.globals.data_device_manager.clone(),
+            state.data_device.clone(),
+        ) else {
+            return;
+        };
+        match request {
+            Request::StartDrag { mime_types, actions, events } => {
+                // As on X11: a button let go before the drag got here starts nothing (the compositor would ignore it).
+                let surface = state.mouse_focused_window.as_ref().map(|w| w.surface());
+                let (Some(surface), Some(MouseButton::Left), None) =
+                    (surface, state.button_pressed, state.bridge_drag.as_ref())
+                else {
+                    let _ = events.send(SourceEvent::Cancelled);
+                    return;
+                };
+                let source = manager.create_data_source(&state.globals.qh, DataSourceKind::BridgeDrag);
+                for mime_type in mime_types {
+                    source.offer(mime_type);
+                }
+                source.set_actions(DndAction::from_bits_truncate(actions));
+                let serial = state.serial_tracker.get(SerialKind::MousePress);
+                device.start_drag(Some(&source), &surface, None, serial.as_raw());
+                state.bridge_drag = Some(BridgeDrag { source, events, started: false });
+            }
+            Request::SetSelection { offers, done } => {
+                let Some(serial) = state.serial_tracker.selection_serial() else {
+                    let _ = done.send(false);
+                    return;
+                };
+                if let Some((old, _)) = state.bridge_selection.take() {
+                    old.destroy();
+                }
+                if offers.is_empty() {
+                    device.set_selection(None, serial.as_raw());
+                } else {
+                    let source =
+                        manager.create_data_source(&state.globals.qh, DataSourceKind::BridgeSelection);
+                    for (mime_type, _) in &offers {
+                        source.offer(mime_type.clone());
+                    }
+                    device.set_selection(Some(&source), serial.as_raw());
+                    state.bridge_selection = Some((source, offers));
+                }
+                let _ = done.send(true);
+            }
+        }
+    }
+
     pub fn enable_ime(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
@@ -885,6 +956,7 @@ pub struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
 
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
+        crate::wayland_bridge::unregister();
         let (loop_handle, registrations) = {
             let mut state = self.0.borrow_mut();
             (
@@ -1097,6 +1169,8 @@ impl WaylandConnection {
                 uri_read_generation: 0,
             },
             external_drag: None,
+            bridge_drag: None,
+            bridge_selection: None,
             click: ClickState {
                 last_click: Instant::now(),
                 last_mouse_button: None,
@@ -1200,6 +1274,22 @@ impl WaylandConnection {
             }),
             "failed to register desktop portal source",
         )?;
+
+        if client.0.borrow().data_device.is_some() {
+            let (sender, requests) = calloop::channel::channel();
+            client.register_source(
+                handle.insert_source(requests, {
+                    let client = pointer.clone();
+                    move |event, _, _| {
+                        if let calloop::channel::Event::Msg(request) = event {
+                            client.handle_bridge_request(request);
+                        }
+                    }
+                }),
+                "failed to register the bridge source",
+            )?;
+            crate::wayland_bridge::register(sender);
+        }
 
         // Receive the outputs' descriptions now, so displays are known before
         // the app's first windows open.
@@ -2598,6 +2688,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     }
                     wl_pointer::ButtonState::Released => {
                         state.button_pressed = None;
+                        // The release reached us, so a bridge drag the compositor never answered did not start (the
+                        // compositor holds the pointer during a real drag): end it, or its caller would wait forever.
+                        if state.bridge_drag.as_ref().is_some_and(|d| !d.started)
+                            && let Some(drag) = state.bridge_drag.take()
+                        {
+                            drag.source.destroy();
+                            let _ = drag.events.send(crate::wayland_bridge::SourceEvent::Cancelled);
+                        }
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseUp(MouseUpEvent {
@@ -2901,8 +2999,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .iter()
                         .find(|wrapper| wrapper.inner.id() == offer.id());
                     let offer = offer.cloned();
+                    crate::wayland_bridge::selection_changed(
+                        offer.as_ref().map(|o| (o.inner.clone(), o.mime_types().to_vec())),
+                        &state.clipboard.connection(),
+                    );
                     state.clipboard.set_offer(offer);
                 } else {
+                    crate::wayland_bridge::selection_changed(None, &state.clipboard.connection());
                     state.clipboard.set_offer(None);
                 }
             }
@@ -3076,6 +3179,50 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
             }
             (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
                 data_source.destroy();
+            }
+            (DataSourceKind::BridgeSelection, wl_data_source::Event::Send { mime_type, fd }) => {
+                let bytes = state.bridge_selection.as_ref().and_then(|(source, offers)| {
+                    (source == data_source)
+                        .then(|| offers.iter().find(|(m, _)| *m == mime_type).map(|(_, b)| b.clone()))
+                        .flatten()
+                });
+                if let Some(bytes) = bytes {
+                    state.clipboard.send_bytes(fd, bytes);
+                }
+            }
+            (DataSourceKind::BridgeSelection, wl_data_source::Event::Cancelled) => {
+                if state.bridge_selection.as_ref().is_some_and(|(s, _)| s == data_source) {
+                    state.bridge_selection = None;
+                }
+                data_source.destroy();
+            }
+            (DataSourceKind::BridgeDrag, event) => {
+                use crate::wayland_bridge::SourceEvent;
+                let Some(drag) = state.bridge_drag.as_mut().filter(|d| d.source == *data_source) else {
+                    return;
+                };
+                drag.started = true;
+                let (message, end) = match event {
+                    wl_data_source::Event::Send { mime_type, fd } => (Some(SourceEvent::Send { mime_type, fd }), false),
+                    wl_data_source::Event::Action { dnd_action } => {
+                        let bits = match dnd_action {
+                            wayland_client::WEnum::Value(a) => a.bits(),
+                            wayland_client::WEnum::Unknown(b) => b,
+                        };
+                        (Some(SourceEvent::Action(bits)), false)
+                    }
+                    wl_data_source::Event::DndDropPerformed => (Some(SourceEvent::DropPerformed), false),
+                    wl_data_source::Event::DndFinished => (Some(SourceEvent::Finished), true),
+                    wl_data_source::Event::Cancelled => (Some(SourceEvent::Cancelled), true),
+                    _ => (None, false),
+                };
+                if let Some(message) = message {
+                    let _ = drag.events.send(message);
+                }
+                if end {
+                    data_source.destroy();
+                    state.bridge_drag = None;
+                }
             }
             (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
                 let Some(external_drag) = state.external_drag.as_ref() else {

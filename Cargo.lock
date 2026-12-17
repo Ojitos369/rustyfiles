@@ -7525,6 +7525,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "dirs 6.0.0",
+ "gpui-pre-linux",
  "image",
  "libc",
  "log",

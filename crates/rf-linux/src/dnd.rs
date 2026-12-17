@@ -348,6 +348,115 @@ fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+/// A drag out of the window on Wayland, through `gpui_linux::wayland_bridge`: gpui's client offers the types and
+/// tells us what the compositor says; the data is written here, on the drag's own thread, so the window never waits.
+///
+/// ponytail: no drag icon (the protocol allows none; the compositor shows its own pointer), and the files of a deferred
+/// payload (an archive's members) are extracted before the drag starts, so a button let go meanwhile starts none.
+mod wl_drag {
+    use super::*;
+    use gpui_linux::wayland_bridge::{self as bridge, SourceEvent};
+    use std::io::Write;
+
+    pub(super) const MIME_TYPES: [&str; 4] = ["text/uri-list", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+
+    /// The bytes of one type of the drag.
+    pub(super) fn data(mime_type: &str, paths: &[PathBuf]) -> Option<Vec<u8>> {
+        match mime_type {
+            "text/uri-list" => Some(crate::uris::uri_list(paths).into_bytes()),
+            "text/plain;charset=utf-8" | "UTF8_STRING" | "text/plain" => Some(plain_paths(paths).into_bytes()),
+            _ => None,
+        }
+    }
+
+    /// What the compositor said so far, and how the drag ended.
+    #[derive(Default)]
+    pub(super) struct Outcome {
+        action: u32,
+        dropped: bool,
+    }
+
+    impl Outcome {
+        /// Takes one event; `Some(effect)` once the drag is over.
+        pub(super) fn step(&mut self, event: &SourceEvent) -> Option<DropEffect> {
+            match event {
+                SourceEvent::Send { .. } => None,
+                SourceEvent::Action(a) => {
+                    self.action = *a;
+                    None
+                }
+                SourceEvent::DropPerformed => {
+                    self.dropped = true;
+                    None
+                }
+                SourceEvent::Finished => Some(self.effect()),
+                SourceEvent::Cancelled => Some(DropEffect(DROPEFFECT_NONE)),
+            }
+        }
+
+        /// The effect of a drop whose target never said Finished (an old one): what was settled on, else a copy.
+        pub(super) fn effect(&self) -> DropEffect {
+            if !self.dropped && self.action == 0 {
+                return DropEffect(DROPEFFECT_NONE);
+            }
+            DropEffect(if self.action & bridge::ACTION_MOVE != 0 { DROPEFFECT_MOVE } else { DROPEFFECT_COPY })
+        }
+
+        pub(super) fn dropped(&self) -> bool {
+            self.dropped
+        }
+    }
+
+    /// `None` when the bridge is not there (gpui is not on Wayland).
+    pub(super) fn run(payload: &mut DragPayload, copy_only: bool) -> Option<anyhow::Result<DropEffect>> {
+        if !bridge::available() {
+            return None;
+        }
+        let paths = match payload.resolve().0 {
+            Ok(paths) => paths.to_vec(),
+            Err(msg) => return Some(Err(anyhow::anyhow!("{msg}"))),
+        };
+        if paths.is_empty() {
+            return Some(Ok(DropEffect(DROPEFFECT_NONE)));
+        }
+        let allowed = if copy_only { DROPEFFECT_COPY_ONLY } else { DROPEFFECT_ALL };
+        let actions = bridge::ACTION_COPY | if copy_only { 0 } else { bridge::ACTION_MOVE };
+        let _guard = DragGuard::enter(allowed, (false, false, false));
+        let rx = bridge::start_drag(MIME_TYPES.iter().map(|m| m.to_string()).collect(), actions)?;
+        let mut outcome = Outcome::default();
+        loop {
+            // After the drop a target has FINISHED_TIMEOUT to say it is done; before it, the drag lasts what the person wants.
+            let event = if outcome.dropped() {
+                match rx.recv_timeout(FINISHED_TIMEOUT) {
+                    Ok(e) => e,
+                    Err(_) => return Some(Ok(outcome.effect())),
+                }
+            } else {
+                match rx.recv() {
+                    Ok(e) => e,
+                    // (gpui's connection went away)
+                    Err(_) => return Some(Ok(DropEffect(DROPEFFECT_NONE))),
+                }
+            };
+            if let SourceEvent::DropPerformed = event {
+                RECENT_DROP_STATE.store(pack_drop_state(monotonic_tick_ms(), (false, false, false), allowed), Ordering::SeqCst);
+            }
+            if let SourceEvent::Send { mime_type, fd } = event {
+                // A writer of its own: a target that reads slowly (or never) must not stop the drag's events.
+                if let Some(bytes) = data(&mime_type, &paths) {
+                    std::thread::spawn(move || {
+                        let _ = std::fs::File::from(fd).write_all(&bytes);
+                    });
+                }
+                continue;
+            }
+            if let Some(effect) = outcome.step(&event) {
+                return Some(Ok(effect));
+            }
+        }
+    }
+}
+
 enum DragPayload {
     Ready(Vec<PathBuf>),
     Deferred(Option<std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>>),
@@ -480,8 +589,12 @@ impl Drop for SourceWindow<'_> {
 }
 
 fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<DropEffect> {
-    // ponytail: native Wayland wl_data_device drag-and-drop is not implemented yet; on Wayland or without X11 this stays a no-op.
+    // On Wayland only gpui's own connection may start a drag (it owns the window and the press's serial).
+    // Without it (gpui on XWayland, or a compositor without a data device) the X11 drag below is tried, as before.
     if is_wayland_session() {
+        if let Some(result) = wl_drag::run(&mut payload, copy_only) {
+            return result;
+        }
         return Ok(DropEffect(DROPEFFECT_NONE));
     }
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
@@ -1222,6 +1335,56 @@ fn send_selection_notify(conn: &RustConnection, req: &SelectionRequestEvent, pro
     };
     let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
     let _ = conn.flush();
+}
+
+#[cfg(test)]
+mod wayland_tests {
+    use super::wl_drag::{data, MIME_TYPES, Outcome};
+    use super::*;
+    use gpui_linux::wayland_bridge::{self as bridge, SourceEvent};
+
+    fn run(events: Vec<SourceEvent>) -> Option<DropEffect> {
+        let mut o = Outcome::default();
+        events.iter().find_map(|e| o.step(e))
+    }
+
+    #[test]
+    fn the_drag_offers_a_uri_list_first_and_the_paths_as_text() {
+        let paths = vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/ñ#%.png")];
+        assert_eq!(MIME_TYPES[0], "text/uri-list");
+        assert_eq!(data("text/uri-list", &paths).unwrap(), crate::uris::uri_list(&paths).into_bytes());
+        for m in &MIME_TYPES[1..] {
+            assert_eq!(data(m, &paths).unwrap(), b"/tmp/a b.txt\n/tmp/\xc3\xb1#%.png".to_vec(), "{m}");
+        }
+        assert!(data("image/png", &paths).is_none());
+    }
+
+    #[test]
+    fn the_effect_follows_what_the_compositor_settled_on() {
+        use SourceEvent::*;
+        let mv = bridge::ACTION_MOVE;
+        let cp = bridge::ACTION_COPY;
+        assert_eq!(run(vec![Action(cp), Action(mv), DropPerformed, Finished]), Some(DropEffect(DROPEFFECT_MOVE)));
+        assert_eq!(run(vec![Action(mv), Action(cp), DropPerformed, Finished]), Some(DropEffect(DROPEFFECT_COPY)));
+        assert_eq!(run(vec![Action(cp), Cancelled]), Some(DropEffect(DROPEFFECT_NONE)));
+        assert_eq!(run(vec![Cancelled]), Some(DropEffect(DROPEFFECT_NONE)));
+        // still running: no answer yet
+        assert_eq!(run(vec![Action(cp), DropPerformed]), None);
+        // a target that never says Finished: the drop counts as what was settled on, else a copy
+        let mut o = Outcome::default();
+        o.step(&DropPerformed);
+        assert!(o.dropped());
+        assert_eq!(o.effect(), DropEffect(DROPEFFECT_COPY));
+        assert_eq!(Outcome::default().effect(), DropEffect(DROPEFFECT_NONE));
+    }
+
+    #[test]
+    fn without_gpui_on_wayland_the_drag_is_left_to_the_old_way() {
+        // (no gpui client runs in tests, so the bridge is not there)
+        assert!(!bridge::available());
+        let mut payload = DragPayload::Ready(vec![PathBuf::from("/tmp")]);
+        assert!(wl_drag::run(&mut payload, false).is_none());
+    }
 }
 
 #[cfg(test)]
