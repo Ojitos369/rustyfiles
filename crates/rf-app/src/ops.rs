@@ -719,8 +719,15 @@ impl FolderView {
                 rf_win::sta::run_clipboard(move |owner| {
                     let _ = ctx.send(rf_win::clipboard::get_content(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
                 });
-                let Ok(Some(made)) = crx.await else { return };
+                let clip_content = crx.await.ok().flatten();
                 let _ = cx.update(|cx| {
+                    // On Linux, `rf_linux::clipboard` handles file URIs, X11 formats and `wl-paste`; `cx.read_from_clipboard()`
+                    // serves as a native Wayland/GPUI fallback for images and text when `wl-paste` is absent or returns nothing.
+                    #[cfg(not(windows))]
+                    let made = clip_content.or_else(|| clipboard_item_as_pasted(cx));
+                    #[cfg(windows)]
+                    let made = clip_content;
+                    let Some(made) = made else { return };
                     // a link on the clipboard, with HyperDownload installed: offered for download into this folder
                     if let Pasted::Text(text) = &made
                         && crate::hyperdownload::is_link(text.trim())
@@ -1674,38 +1681,77 @@ fn encode_pasted_image(img: &image::RgbaImage, format: crate::settings::PasteIma
     Ok(bytes)
 }
 
+/// Converts GPUI's `ClipboardItem` into `Pasted`, preferring an image over plain text.
+#[cfg(not(windows))]
+fn clipboard_item_as_pasted(cx: &App) -> Option<Pasted> {
+    let item = cx.read_from_clipboard()?;
+    for entry in item.entries() {
+        if let gpui::ClipboardEntry::Image(img) = entry {
+            if img.bytes.is_empty() {
+                continue;
+            }
+            if img.format == gpui::ImageFormat::Png {
+                return Some(Pasted::Png(img.bytes.clone()));
+            }
+            if let Ok(decoded) = image::load_from_memory(&img.bytes) {
+                let rgba = decoded.into_rgba8();
+                return Some(Pasted::Rgba { w: rgba.width(), h: rgba.height(), rgba: rgba.into_raw() });
+            }
+        }
+    }
+    item.text().filter(|t| !t.trim().is_empty()).map(Pasted::Text)
+}
+
 /// Writes the clipboard's text or picture into `dir` as a new file ("Yapıştırılan metin ....txt", "Yapıştırılan resim ....png"; a
-/// picture is saved in the format Settings names, PNG unless it says otherwise), then selects it with its rename box open, as a new
-/// file is.
+/// picture is saved in the format Settings names, PNG unless it says otherwise) via Status Center so it reports progress and can
+/// be cancelled/undone, then selects it with its rename box open, as a new file is.
 fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &mut App) {
     let format = cx.global::<crate::settings::Settings>().paste_image_format;
-    let task = cx.background_spawn(async move {
-        let (label, ext, bytes) = match what {
-            Pasted::Text(t) => (t!("Yapıştırılan metin"), ".txt", t.into_bytes()),
-            Pasted::Png(png) if format == crate::settings::PasteImageFormat::Png => (t!("Yapıştırılan resim"), ".png", png),
-            Pasted::Png(png) => {
-                let img = image::load_from_memory(&png)?.into_rgba8();
-                (t!("Yapıştırılan resim"), format.ext(), encode_pasted_image(&img, format)?)
+    let title = format!("{}: {}", t!("Yapıştırılıyor"), dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string()));
+    let created = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    let out = created.clone();
+    crate::status_center::start_with(
+        cx,
+        title,
+        move |t| {
+            let (label, ext, bytes) = match what {
+                Pasted::Text(txt) => (t!("Yapıştırılan metin"), ".txt", txt.into_bytes()),
+                Pasted::Png(png) if format == crate::settings::PasteImageFormat::Png => (t!("Yapıştırılan resim"), ".png", png),
+                Pasted::Png(png) => {
+                    let img = image::load_from_memory(&png)?.into_rgba8();
+                    (t!("Yapıştırılan resim"), format.ext(), encode_pasted_image(&img, format)?)
+                }
+                Pasted::Rgba { w, h, rgba } => {
+                    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| anyhow::anyhow!("picture size"))?;
+                    (t!("Yapıştırılan resim"), format.ext(), encode_pasted_image(&img, format)?)
+                }
+            };
+            if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(false);
             }
-            Pasted::Rgba { w, h, rgba } => {
-                let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| anyhow::anyhow!("picture size"))?;
-                (t!("Yapıştırılan resim"), format.ext(), encode_pasted_image(&img, format)?)
-            }
-        };
-        let stem = pasted_stem(label, chrono::Local::now().naive_local());
-        let path = fileops::unique_name(&dir, &stem, ext);
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))?;
-        anyhow::Ok(path)
-    });
-    cx.spawn(async move |cx| match task.await {
-        Ok(path) => {
-            crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
+            let total = bytes.len() as u64;
+            let stem = pasted_stem(label, chrono::Local::now().naive_local());
+            let path = fileops::unique_name(&dir, &stem, ext);
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-            let _ = view.update(cx, |v, cx| v.expect_new_item(name, cx));
-        }
-        Err(e) => log::warn!("paste as a file: {e:#}"),
-    })
-    .detach();
+            t.bytes.set(0, total);
+            (t.on_progress)(1000, 0, name.clone());
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))?;
+            t.bytes.set(total, total);
+            (t.on_progress)(1000, 1000, name);
+            *out.lock().unwrap() = Some(path);
+            Ok(true)
+        },
+        Some(Box::new(move |ok, cx| {
+            if !ok {
+                return;
+            }
+            if let Some(path) = created.lock().unwrap().take() {
+                crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                let _ = view.update(cx, |v, cx| v.expect_new_item(name, cx));
+            }
+        })),
+    );
 }
 
 pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
