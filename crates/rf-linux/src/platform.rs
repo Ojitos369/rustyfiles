@@ -298,14 +298,26 @@ pub mod apps {
         pub(crate) exec: String,
         pub(crate) icon: String,
         pub(crate) mime_types: Vec<String>,
+        pub(crate) terminal: bool,
+        pub(crate) path: Option<String>,
+        pub(crate) no_display: bool,
     }
 
-    /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
-    /// nor `NoDisplay`, and its `TryExec=` (when it has one) really installed.
-    fn entry_of(id: &str, text: &str) -> Option<Entry> {
+    enum ParsedEntry {
+        /// Entry exists and is not hidden.
+        Valid(Entry),
+        /// Entry is explicitly `Hidden=true` and must shadow lower-priority directories.
+        Hidden,
+        /// Not a usable application entry.
+        Ignored,
+    }
+
+    /// Parses a `.desktop` file's `[Desktop Entry]` section.
+    fn parse_entry(id: &str, text: &str) -> ParsedEntry {
         let mut section = false;
         let (mut name, mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new(), String::new());
-        let (mut try_exec, mut hidden, mut no_display) = (None, false, false);
+        let (mut try_exec, mut hidden, mut no_display, mut terminal) = (None, false, false, false);
+        let mut work_path: Option<String> = None;
         let mut mime_types = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -324,6 +336,8 @@ pub mod apps {
                 "Icon" => icon = v.to_string(),
                 "TryExec" => try_exec = Some(v.to_string()),
                 "Type" => kind = v.to_string(),
+                "Path" if !v.is_empty() => work_path = Some(v.to_string()),
+                "Terminal" => terminal = v.eq_ignore_ascii_case("true"),
                 "MimeType" => {
                     mime_types = v
                         .split(';')
@@ -337,21 +351,26 @@ pub mod apps {
                 _ => {}
             }
         }
-        if kind != "Application" || hidden || no_display || name.is_empty() || exec.is_empty() {
-            return None;
+        if hidden {
+            return ParsedEntry::Hidden;
+        }
+        if kind != "Application" || name.is_empty() || exec.is_empty() {
+            return ParsedEntry::Ignored;
         }
         if let Some(t) = try_exec.filter(|t| !t.is_empty()) {
             let there = if t.contains('/') { Path::new(&t).is_file() } else { crate::on_path(&t) };
             if !there {
-                return None;
+                return ParsedEntry::Ignored;
             }
         }
-        Some(Entry { id: id.to_string(), name, exec, icon, mime_types })
+        ParsedEntry::Valid(Entry { id: id.to_string(), name, exec, icon, mime_types, terminal, path: work_path, no_display })
     }
 
     /// The applications of these data folders, each `.desktop` id once (the first folder keeps one it shares with a later
-    /// folder, as the XDG spec says), sorted by name.
-    pub(crate) fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
+    /// folder, including `Hidden=true` shadowing), sorted by name. When `include_no_display` is `false`, `NoDisplay=true`
+    /// entries are omitted (for the app launcher list); when `true`, they are kept (for MIME handlers).
+    pub(crate) fn entries_in_with_hidden(dirs: &[PathBuf], include_no_display: bool) -> Vec<Entry> {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut by_id: std::collections::BTreeMap<String, Entry> = std::collections::BTreeMap::new();
         for d in dirs {
             let Ok(rd) = std::fs::read_dir(d.join("applications")) else { continue };
@@ -361,18 +380,28 @@ pub mod apps {
                     continue;
                 }
                 let Some(id) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
-                if by_id.contains_key(&id) {
+                if !seen.insert(id.clone()) {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                if let Some(entry) = entry_of(&id, &text) {
-                    by_id.insert(id, entry);
+                match parse_entry(&id, &text) {
+                    ParsedEntry::Valid(entry) => {
+                        if include_no_display || !entry.no_display {
+                            by_id.insert(id, entry);
+                        }
+                    }
+                    ParsedEntry::Hidden | ParsedEntry::Ignored => {}
                 }
             }
         }
         let mut v: Vec<Entry> = by_id.into_values().collect();
         v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
         v
+    }
+
+    /// The visible applications of these data folders (`NoDisplay=true` excluded), sorted by name.
+    pub(crate) fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
+        entries_in_with_hidden(dirs, false)
     }
 
     /// The installed applications of the desktop: what "All apps" lists and what the default-app chooser offers.

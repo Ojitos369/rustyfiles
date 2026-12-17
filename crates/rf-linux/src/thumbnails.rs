@@ -306,16 +306,37 @@ fn uri_of(p: &Path) -> String {
     s
 }
 
-/// A thumbnailer's `Exec=` line split into words, with its quotes.
+/// A thumbnailer's `Exec=` line split into words, with its quotes and backslash escapes.
 pub(crate) fn split_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
     let mut any = false;
-    for ch in s.chars() {
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
         match (quote, ch) {
+            (Some('"'), '\\') => {
+                if let Some(next) = chars.next() {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            }
             (Some(q), c) if c == q => quote = None,
             (Some(_), c) => cur.push(c),
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    any = true;
+                } else {
+                    cur.push('\\');
+                }
+            }
             (None, '"' | '\'') => {
                 quote = Some(ch);
                 any = true;
