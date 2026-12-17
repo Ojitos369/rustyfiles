@@ -258,6 +258,9 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // The fd comes from the compositor and is blocking: a reader that stops halfway would freeze the event loop
+        // inside `write`. Non-blocking, a full pipe gives `WouldBlock` and the loop writes the rest when it drains.
+        set_nonblocking(&fd);
         let mut written = 0;
         self.loop_handle
             .insert_source(
@@ -284,5 +287,37 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+/// Makes writes and reads on `fd` return `WouldBlock` instead of waiting.
+pub(crate) fn set_nonblocking(fd: &impl AsRawFd) {
+    // SAFETY: fcntl on a descriptor that stays open for the call; only the status flags change.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags != -1 {
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_pipe_does_not_block_a_non_blocking_writer() {
+        let pipe = Pipe::new().unwrap();
+        let mut writer = File::from(OwnedFd::from(pipe.write));
+        set_nonblocking(&writer);
+        let chunk = [0u8; 4096];
+        // without O_NONBLOCK this loop would hang the test once the pipe (64 KiB) is full
+        let err = loop {
+            if let Err(e) = writer.write(&chunk) {
+                break e;
+            }
+        };
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        drop(pipe.read);
     }
 }

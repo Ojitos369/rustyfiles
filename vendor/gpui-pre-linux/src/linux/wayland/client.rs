@@ -531,6 +531,16 @@ pub(crate) struct BridgeDrag {
     events: std::sync::mpsc::Sender<crate::wayland_bridge::SourceEvent>,
     /// Some event came from the compositor, so the drag did start.
     started: bool,
+    /// When the drop happened; a target that never answers `DndFinished` must not hold the drag forever.
+    dropped_at: Option<std::time::Instant>,
+}
+
+/// How long after the drop a bridge drag waits for `DndFinished` before the next drag may replace it.
+const BRIDGE_DROP_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a bridge drag dropped at `dropped_at` has waited for its target for too long.
+fn bridge_drop_expired(dropped_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    dropped_at.is_some_and(|t| now.saturating_duration_since(t) >= BRIDGE_DROP_LIMIT)
 }
 
 pub(crate) struct ExternalDrag {
@@ -741,6 +751,13 @@ impl WaylandClientStatePtr {
         match request {
             Request::StartDrag { mime_types, actions, events } => {
                 // As on X11: a button let go before the drag got here starts nothing (the compositor would ignore it).
+                if state.bridge_drag.as_ref().is_some_and(|d| bridge_drop_expired(d.dropped_at, std::time::Instant::now())) {
+                    // the target never finished: end that drag so this one can start
+                    if let Some(old) = state.bridge_drag.take() {
+                        old.source.destroy();
+                        let _ = old.events.send(crate::wayland_bridge::SourceEvent::Cancelled);
+                    }
+                }
                 let surface = state.mouse_focused_window.as_ref().map(|w| w.surface());
                 let (Some(surface), Some(MouseButton::Left), None) =
                     (surface, state.button_pressed, state.bridge_drag.as_ref())
@@ -755,16 +772,17 @@ impl WaylandClientStatePtr {
                 source.set_actions(DndAction::from_bits_truncate(actions));
                 let serial = state.serial_tracker.get(SerialKind::MousePress);
                 device.start_drag(Some(&source), &surface, None, serial.as_raw());
-                state.bridge_drag = Some(BridgeDrag { source, events, started: false });
+                state.bridge_drag = Some(BridgeDrag { source, events, started: false, dropped_at: None });
             }
             Request::SetSelection { offers, done } => {
                 let Some(serial) = state.serial_tracker.selection_serial() else {
                     let _ = done.send(false);
                     return;
                 };
-                if let Some((old, _)) = state.bridge_selection.take() {
-                    old.destroy();
-                }
+                // The old source is not destroyed here: the compositor cancels it when the new selection replaces it
+                // (`Cancelled` below destroys it). Destroying it first makes compositors send `selection(NULL)` to us
+                // before the new one, which would empty the clipboard cache of the program.
+                state.bridge_selection.take();
                 if offers.is_empty() {
                     device.set_selection(None, serial.as_raw());
                 } else {
@@ -3222,7 +3240,10 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                         };
                         (Some(SourceEvent::Action(bits)), false)
                     }
-                    wl_data_source::Event::DndDropPerformed => (Some(SourceEvent::DropPerformed), false),
+                    wl_data_source::Event::DndDropPerformed => {
+                        drag.dropped_at = Some(std::time::Instant::now());
+                        (Some(SourceEvent::DropPerformed), false)
+                    }
                     wl_data_source::Event::DndFinished => (Some(SourceEvent::Finished), true),
                     wl_data_source::Event::Cancelled => (Some(SourceEvent::Cancelled), true),
                     _ => (None, false),
@@ -3660,5 +3681,13 @@ mod tests {
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 18)]
         );
+    }
+
+    #[test]
+    fn a_bridge_drag_expires_only_after_its_drop_waited_too_long() {
+        let now = std::time::Instant::now();
+        assert!(!bridge_drop_expired(None, now + std::time::Duration::from_secs(3600)));
+        assert!(!bridge_drop_expired(Some(now), now + BRIDGE_DROP_LIMIT / 2));
+        assert!(bridge_drop_expired(Some(now), now + BRIDGE_DROP_LIMIT));
     }
 }
