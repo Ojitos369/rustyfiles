@@ -3175,19 +3175,23 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
 }
 
 #[cfg(not(windows))]
-pub const LINUX_TOAST_MS: u64 = 2800;
+pub(crate) const LINUX_TOAST_MS: u64 = 2800;
 
 #[cfg(not(windows))]
-pub fn should_show_linux_toast(
+pub(crate) fn should_show_linux_toast(
     phase: &OpPhase,
     dismissed: bool,
     ended_elapsed_ms: Option<u64>,
     stage_hidden: bool,
+    had_card: bool,
     brief_noticed_or_asking: bool,
-    surface_is_card: bool,
-    surface_is_strip: bool,
+    surface: crate::transfer_view::Surface,
 ) -> bool {
     if dismissed {
+        return false;
+    }
+    // Respect TransferProgress::StatusCenter (Surface::Nothing): never show floating toasts.
+    if surface == crate::transfer_view::Surface::Nothing {
         return false;
     }
     let active = match phase {
@@ -3198,62 +3202,102 @@ pub fn should_show_linux_toast(
     if !active {
         return false;
     }
-    if surface_is_card && !stage_hidden {
-        return false;
+    match surface {
+        crate::transfer_view::Surface::Nothing => false,
+        crate::transfer_view::Surface::Card => {
+            // Do not duplicate an active card or resurrect a toast after a card closed (e.g. CARD_CANCELLED_MS < LINUX_TOAST_MS).
+            stage_hidden && !had_card
+        }
+        crate::transfer_view::Surface::Strip => {
+            // Strip already renders Failed ops and long (>=600ms) or asking Running ops.
+            if matches!(phase, OpPhase::Failed(_)) {
+                return false;
+            }
+            !(matches!(phase, OpPhase::Running) && brief_noticed_or_asking)
+        }
     }
-    if surface_is_strip && matches!(phase, OpPhase::Running) && brief_noticed_or_asking {
-        return false;
+}
+
+#[cfg(not(windows))]
+pub(crate) fn linux_toast_bottom(
+    base_bottom: f32,
+    surface: crate::transfer_view::Surface,
+    visible_cards: usize,
+    has_more_pill: bool,
+) -> f32 {
+    if surface != crate::transfer_view::Surface::Card || visible_cards == 0 {
+        return base_bottom;
     }
-    true
+    // Stack above visible transfer cards (~104px + 8px gap each) and optional "+N" pill (22px + 8px gap).
+    let cards_h = visible_cards as f32 * 112.0 + if has_more_pill { 30.0 } else { 0.0 };
+    base_bottom + cards_h + 8.0
 }
 
 /// Compact Linux operation toast for fast (<600 ms) or recently completed operations
 /// (copy, move, paste, delete, extract) that `transfer_view` hides or clears immediately.
 #[cfg(not(windows))]
-pub fn linux_op_toast(
+pub(crate) fn linux_op_toast(
     ops: &Entity<Ops>,
     p: &Palette,
     bottom: f32,
-    surface_is_card: bool,
-    surface_is_strip: bool,
+    surface: crate::transfer_view::Surface,
     cx: &App,
 ) -> Option<AnyElement> {
+    if surface == crate::transfer_view::Surface::Nothing {
+        return None;
+    }
     let o = ops.read(cx);
     if o.open {
         return None;
     }
+    let views = o.views();
     let op = o.ops.iter().rev().find(|op| {
         let ended_ms = op.ended.map(|e| e.elapsed().as_millis() as u64);
         let v = op.view();
+        let stage_hidden = v.stage == xfer::Stage::Hidden;
+        let had_card = !stage_hidden || v.brief.noticed || v.brief.asking || v.brief.failed;
         should_show_linux_toast(
             &op.phase,
             op.dismissed,
             ended_ms,
-            v.stage == xfer::Stage::Hidden,
+            stage_hidden,
+            had_card,
             v.brief.noticed || v.brief.asking,
-            surface_is_card,
-            surface_is_strip,
+            surface,
         )
     })?;
+    let toast_bottom = if surface == crate::transfer_view::Surface::Card {
+        let stages: Vec<(u64, xfer::Stage)> = views.iter().map(|v| (v.id, v.stage)).collect();
+        let stack = xfer::stack(&stages);
+        linux_toast_bottom(bottom, surface, stack.shown.len(), stack.more > 0)
+    } else {
+        bottom
+    };
     let v = op.view();
     let id = v.id;
-    let green: Hsla = gpui_kit::rgb(0x30D158).into();
+    // Theme-aware success green: #0F7B0F gives >=5.2:1 on light card_bg (#F9F9F9); #30D158 gives >=7.3:1 on dark.
+    let success: Hsla = if p.dark {
+        gpui_kit::rgb(0x30D158).into()
+    } else {
+        gpui_kit::rgb(0x0F7B0F).into()
+    };
     let (icon, accent, subtitle) = match &v.phase {
         OpPhase::Running => {
             let pct = v.frac.map(|f| format!(" · {}", crate::i18n::pct(f * 100.0))).unwrap_or_default();
             (L::LoaderCircle, p.accent, format!("{}{pct}", v.words))
         }
-        OpPhase::Done => (L::CircleCheck, green, t!("Tamamlandı").to_string()),
+        OpPhase::Done => (L::CircleCheck, success, t!("Tamamlandı").to_string()),
         OpPhase::Cancelled => (L::CircleSlash, p.text_secondary, t!("İptal edildi").to_string()),
-        OpPhase::Failed(why) => (L::CircleAlert, p.danger, why.clone()),
+        OpPhase::Failed(why) => (L::CircleAlert, p.danger, crate::i18n::td(why).to_string()),
     };
+    let border_color = accent.opacity(if p.dark { 0.65 } else { 0.85 });
     let ops_open = ops.clone();
     let ops_dismiss = ops.clone();
     let ops_undo = ops.clone();
     Some(
         div()
             .absolute()
-            .bottom(px(bottom))
+            .bottom(px(toast_bottom))
             .right(px(16.))
             .child(
                 h_flex()
@@ -3267,7 +3311,7 @@ pub fn linux_op_toast(
                     .rounded(theme::RADIUS)
                     .bg(p.card_bg)
                     .border_1()
-                    .border_color(accent.opacity(0.65))
+                    .border_color(border_color)
                     .shadow_lg()
                     .occlude()
                     .cursor_pointer()
@@ -3343,21 +3387,63 @@ pub fn linux_op_toast(
 
 #[cfg(all(test, not(windows)))]
 mod linux_toast_tests {
-    use super::{LINUX_TOAST_MS, OpPhase, should_show_linux_toast};
+    use super::{LINUX_TOAST_MS, OpPhase, linux_toast_bottom, should_show_linux_toast};
+    use crate::transfer_view::Surface;
 
     #[test]
-    fn fast_and_completed_ops_show_toast_without_duplicating_card_or_strip() {
-        // Fast (<600ms) running op in StatusBar mode shows toast.
-        assert!(should_show_linux_toast(&OpPhase::Running, false, None, true, false, false, true));
-        // Long (>=600ms) running op in StatusBar mode is already on the strip.
-        assert!(!should_show_linux_toast(&OpPhase::Running, false, None, true, true, false, true));
-        // Finished fast op shows toast for LINUX_TOAST_MS, then hides.
-        assert!(should_show_linux_toast(&OpPhase::Done, false, Some(200), true, false, false, true));
-        assert!(!should_show_linux_toast(&OpPhase::Done, false, Some(LINUX_TOAST_MS), true, false, false, true));
-        // Card mode already showing the card does not duplicate with a toast.
-        assert!(!should_show_linux_toast(&OpPhase::Done, false, Some(200), false, true, true, false));
-        // Failed op stays visible until dismissed.
-        assert!(should_show_linux_toast(&OpPhase::Failed("err".into()), false, Some(60_000), false, false, false, true));
-        assert!(!should_show_linux_toast(&OpPhase::Failed("err".into()), true, Some(100), false, false, false, true));
+    fn surface_nothing_never_shows_floating_toast() {
+        for phase in [
+            OpPhase::Running,
+            OpPhase::Done,
+            OpPhase::Cancelled,
+            OpPhase::Failed("err".into()),
+        ] {
+            assert!(!should_show_linux_toast(&phase, false, Some(100), true, false, false, Surface::Nothing));
+        }
+    }
+
+    #[test]
+    fn surface_strip_handles_running_done_cancelled_and_never_duplicates_failed() {
+        // Fast (<600ms) running op shows toast; long (>=600ms) or asking running op is on strip.
+        assert!(should_show_linux_toast(&OpPhase::Running, false, None, true, false, false, Surface::Strip));
+        assert!(!should_show_linux_toast(&OpPhase::Running, false, None, true, true, true, Surface::Strip));
+
+        // Done and Cancelled show for LINUX_TOAST_MS, then hide.
+        assert!(should_show_linux_toast(&OpPhase::Done, false, Some(200), true, false, false, Surface::Strip));
+        assert!(!should_show_linux_toast(&OpPhase::Done, false, Some(LINUX_TOAST_MS), true, false, false, Surface::Strip));
+        assert!(should_show_linux_toast(&OpPhase::Cancelled, false, Some(500), true, false, false, Surface::Strip));
+        assert!(!should_show_linux_toast(&OpPhase::Cancelled, false, Some(LINUX_TOAST_MS), true, false, false, Surface::Strip));
+
+        // Strip already renders Failed ops: never duplicate with a floating toast.
+        assert!(!should_show_linux_toast(&OpPhase::Failed("err".into()), false, Some(100), true, false, false, Surface::Strip));
+    }
+
+    #[test]
+    fn surface_card_never_duplicates_card_or_reappears_after_card_closes() {
+        // Fast (<600ms) op that never got a card shows toast while running and briefly after Done/Cancelled.
+        assert!(should_show_linux_toast(&OpPhase::Running, false, None, true, false, false, Surface::Card));
+        assert!(should_show_linux_toast(&OpPhase::Done, false, Some(200), true, false, false, Surface::Card));
+        assert!(should_show_linux_toast(&OpPhase::Cancelled, false, Some(200), true, false, false, Surface::Card));
+        assert!(!should_show_linux_toast(&OpPhase::Done, false, Some(LINUX_TOAST_MS), true, false, false, Surface::Card));
+
+        // Active card (stage_hidden == false) must not duplicate with toast.
+        assert!(!should_show_linux_toast(&OpPhase::Done, false, Some(200), false, true, true, Surface::Card));
+
+        // Cancelled op whose card closed after CARD_CANCELLED_MS (2000ms < 2800ms) had_card == true: no ghost toast!
+        assert!(!should_show_linux_toast(&OpPhase::Cancelled, false, Some(2100), true, true, true, Surface::Card));
+
+        // Failed op in Card mode always shows a card (had_card == true): no duplicate toast.
+        assert!(!should_show_linux_toast(&OpPhase::Failed("err".into()), false, Some(100), false, true, false, Surface::Card));
+
+        // Dismissed op never shows.
+        assert!(!should_show_linux_toast(&OpPhase::Done, true, Some(100), true, false, false, Surface::Card));
+    }
+
+    #[test]
+    fn linux_toast_stacks_above_visible_cards_without_overlap() {
+        assert_eq!(linux_toast_bottom(44.0, Surface::Strip, 2, true), 44.0);
+        assert_eq!(linux_toast_bottom(44.0, Surface::Card, 0, false), 44.0);
+        assert!(linux_toast_bottom(44.0, Surface::Card, 1, false) > 44.0 + 100.0);
+        assert!(linux_toast_bottom(44.0, Surface::Card, 2, true) > linux_toast_bottom(44.0, Surface::Card, 2, false));
     }
 }

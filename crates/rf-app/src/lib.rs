@@ -138,11 +138,7 @@ mod update_splash;
 mod shelf_view;
 #[cfg(not(windows))]
 mod drag_preview;
-#[cfg(not(windows))]
-pub use drag_preview::{DragEffect, extra_count, preview_label, resolve_effect};
 mod status_center;
-#[cfg(not(windows))]
-pub use status_center::{LINUX_TOAST_MS, OpPhase, should_show_linux_toast};
 mod stopped_drives;
 mod usb_hotkey;
 mod transfer_view;

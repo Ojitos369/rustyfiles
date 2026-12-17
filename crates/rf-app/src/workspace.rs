@@ -788,7 +788,7 @@ pub struct Workspace {
     sidebar_ext_drag: bool,
     /// In-window floating drag preview on Linux while `ExternalPaths` is dragged over the window.
     #[cfg(not(windows))]
-    drag_preview: Option<crate::drag_preview::DragPreviewState>,
+    drag_preview: Entity<crate::drag_preview::DragPreview>,
     /// Folders dragged over a pinned place's top or bottom edge: they are pinned before (`false`) or after (`true`) it, where a
     /// line shows, as in Explorer's Quick access. Over the rest of the row they go into that folder.
     pin_insert: Option<(PathBuf, bool)>,
@@ -2199,7 +2199,7 @@ impl Workspace {
             drag_hover_tab: None,
             sidebar_ext_drag: false,
             #[cfg(not(windows))]
-            drag_preview: None,
+            drag_preview: cx.new(|_| crate::drag_preview::DragPreview::new()),
             pin_insert: None,
             pin_drag_dirs: None,
             pin_header_drop: None,
@@ -10012,10 +10012,6 @@ impl Render for Workspace {
             self.focus_active(window, cx);
         }
         let p = Palette::for_window(window);
-        #[cfg(not(windows))]
-        if !cx.has_active_drag() && self.drag_preview.is_some() {
-            self.drag_preview = None;
-        }
         // (the Open / Save window is matte, see `Palette::matte`, unless the material is Mica: Mica shows the wallpaper's colour, never
         // the program the window opens over, and a user missed it there, issue 226)
         // (or when the user wants the window's own material there too, HyperGlass included: Settings › Advanced)
@@ -10293,8 +10289,7 @@ impl Render for Workspace {
                 &self.ops,
                 &p,
                 if show_statusbar { 44.0 } else { 12.0 },
-                surface == crate::transfer_view::Surface::Card,
-                surface == crate::transfer_view::Surface::Strip,
+                surface,
                 cx,
             )
         }).flatten();
@@ -10877,13 +10872,20 @@ impl Render for Workspace {
                 #[cfg(not(windows))]
                 {
                     d.on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
-                        if crate::drag_preview::update_from_move(&mut this.drag_preview, ev.event.position, ev.drag(cx).paths()) {
-                            cx.notify();
-                        }
+                        let (ptr, count, first) = {
+                            let paths = ev.drag(cx).paths();
+                            (paths.as_ptr() as usize, paths.len(), paths.first().cloned())
+                        };
+                        this.drag_preview.update(cx, |dp, cx| {
+                            dp.update_from_move(ev.event.position, ev.event.modifiers, ptr, count, first, cx);
+                        });
                     }))
                     .on_drop(cx.listener(|this, _: &ExternalPaths, _, cx| {
-                        if this.drag_preview.take().is_some() {
-                            cx.notify();
+                        this.drag_preview.update(cx, |dp, cx| dp.clear(cx));
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.drag_preview.update(cx, |dp, cx| dp.clear(cx));
                         }
                     }))
                 }
@@ -11214,7 +11216,7 @@ impl Render for Workspace {
             .when(cfg!(not(windows)), |d| {
                 #[cfg(not(windows))]
                 {
-                    d.children(self.drag_preview.as_ref().and_then(|st| crate::drag_preview::render(st, &p)))
+                    d.child(self.drag_preview.clone())
                 }
                 #[cfg(windows)]
                 {
