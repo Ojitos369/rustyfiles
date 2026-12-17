@@ -94,7 +94,12 @@ const URI_LIST: &str = "text/uri-list";
 const KDE_CUT: &str = "application/x-kde-cutselection";
 const UTF8: &str = "UTF8_STRING";
 const TEXT_PLAIN: &str = "text/plain;charset=utf-8";
+const TEXT_PLAIN_BARE: &str = "text/plain";
+const STRING: &str = "STRING";
 const PNG: &str = "image/png";
+const JPEG: &str = "image/jpeg";
+const WEBP: &str = "image/webp";
+const BMP: &str = "image/bmp";
 
 /// `copy` or `cut`, then one `file://` URI per line, no newline at the end (what Nautilus writes and reads).
 fn gnome_files(paths: &[PathBuf], kind: Transfer) -> String {
@@ -128,8 +133,8 @@ impl Ours {
     /// The formats we offer, best first.
     fn formats(&self) -> Vec<&'static str> {
         match self {
-            Ours::Files(_, Transfer::Move) => vec![GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN],
-            Ours::Files(..) => vec![GNOME, URI_LIST, UTF8, TEXT_PLAIN],
+            Ours::Files(_, Transfer::Move) => vec![GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE],
+            Ours::Files(..) => vec![GNOME, URI_LIST, UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE],
             Ours::Png(_) => vec![PNG],
         }
     }
@@ -140,7 +145,7 @@ impl Ours {
                 GNOME => Some(gnome_files(paths, *kind).into_bytes()),
                 URI_LIST => Some(uris::uri_list(paths).into_bytes()),
                 KDE_CUT if *kind == Transfer::Move => Some(b"1".to_vec()),
-                UTF8 | TEXT_PLAIN => {
+                UTF8 | TEXT_PLAIN | TEXT_PLAIN_BARE => {
                     use std::os::unix::ffi::OsStrExt;
                     Some(paths.iter().map(|p| p.as_os_str().as_bytes()).collect::<Vec<_>>().join(&b'\n'))
                 }
@@ -192,8 +197,26 @@ fn read_files_consistent<S, T: PartialEq>(
     None
 }
 
+/// Picks a picture first (PNG or another image MIME type decoded to RGBA), and plain text only when no picture is offered
+/// (so copying an image with alt-text/URL from a browser pastes the image, not a .txt).
 fn pick_content(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Content> {
-    for f in [UTF8, TEXT_PLAIN] {
+    if formats.contains(&PNG)
+        && let Some(d) = fetch(PNG)
+        && !d.is_empty()
+    {
+        return Some(Content::Png(d));
+    }
+    for f in [JPEG, WEBP, BMP] {
+        if formats.contains(&f)
+            && let Some(d) = fetch(f)
+            && !d.is_empty()
+            && let Ok(img) = image::load_from_memory(&d)
+        {
+            let rgba = img.into_rgba8();
+            return Some(Content::Rgba { w: rgba.width(), h: rgba.height(), rgba: rgba.into_raw() });
+        }
+    }
+    for f in [UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE, STRING] {
         if formats.contains(&f)
             && let Some(d) = fetch(f)
         {
@@ -203,14 +226,17 @@ fn pick_content(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>
             }
         }
     }
-    (formats.contains(&PNG)).then(|| fetch(PNG)).flatten().filter(|d| !d.is_empty()).map(Content::Png)
+    None
 }
 
 /// The cache the cheap calls read.
 fn publish(formats: &[&str]) {
     let files = formats.contains(&GNOME) || formats.contains(&URI_LIST);
     HAS_FILES.store(files, Ordering::SeqCst);
-    CAN_PASTE.store(files || [UTF8, TEXT_PLAIN, PNG].iter().any(|f| formats.contains(f)), Ordering::SeqCst);
+    CAN_PASTE.store(
+        files || [PNG, JPEG, WEBP, BMP, UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE, STRING].iter().any(|f| formats.contains(f)),
+        Ordering::SeqCst,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -283,7 +309,11 @@ x11rb::atom_manager! {
         URI_LIST: b"text/uri-list",
         KDE_CUT: b"application/x-kde-cutselection",
         TEXT_PLAIN: b"text/plain;charset=utf-8",
+        TEXT_PLAIN_BARE: b"text/plain",
         IMAGE_PNG: b"image/png",
+        IMAGE_JPEG: b"image/jpeg",
+        IMAGE_WEBP: b"image/webp",
+        IMAGE_BMP: b"image/bmp",
         RF_CLIP: b"_RUSTYFILES_CLIPBOARD",
         RF_TIME: b"_RUSTYFILES_TIME",
     }
@@ -566,9 +596,21 @@ impl X {
         Ok(X { conn, win, atoms, our_change: CURRENT_TIME, owned_since: CURRENT_TIME })
     }
 
-    fn known(&self) -> [(&'static str, Atom); 6] {
+    fn known(&self) -> [(&'static str, Atom); 11] {
         let a = &self.atoms;
-        [(GNOME, a.GNOME_FILES), (URI_LIST, a.URI_LIST), (KDE_CUT, a.KDE_CUT), (UTF8, a.UTF8_STRING), (TEXT_PLAIN, a.TEXT_PLAIN), (PNG, a.IMAGE_PNG)]
+        [
+            (GNOME, a.GNOME_FILES),
+            (URI_LIST, a.URI_LIST),
+            (KDE_CUT, a.KDE_CUT),
+            (UTF8, a.UTF8_STRING),
+            (TEXT_PLAIN, a.TEXT_PLAIN),
+            (TEXT_PLAIN_BARE, a.TEXT_PLAIN_BARE),
+            (STRING, AtomEnum::STRING.into()),
+            (PNG, a.IMAGE_PNG),
+            (JPEG, a.IMAGE_JPEG),
+            (WEBP, a.IMAGE_WEBP),
+            (BMP, a.IMAGE_BMP),
+        ]
     }
 
     fn answer(&self, req: &SelectionRequestEvent, ours: &Ours) {
@@ -699,7 +741,10 @@ mod wl {
         let out = run(cmd)?;
         let list = String::from_utf8_lossy(&out);
         let offered: Vec<&str> = list.lines().map(str::trim).collect();
-        Some([GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, PNG].into_iter().filter(|f| offered.contains(f)).collect())
+        Some([GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE, STRING, PNG, JPEG, WEBP, BMP]
+            .into_iter()
+            .filter(|f| offered.contains(f))
+            .collect())
     }
 
     pub(super) fn read(format: &str) -> Option<Vec<u8>> {
@@ -881,7 +926,7 @@ mod tests {
             let _ = self.0.wait();
         }
     }
-    fn xclip_in(target: &str, data: &str) -> Xclip {
+    fn xclip_in_bytes(target: &str, data: &[u8]) -> Xclip {
         use std::io::Write;
         let mut child = std::process::Command::new("xclip")
             .args(["-i", "-selection", "clipboard", "-t", target, "-quiet"])
@@ -890,8 +935,12 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(data.as_bytes()).unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
         Xclip(child)
+    }
+
+    fn xclip_in(target: &str, data: &str) -> Xclip {
+        xclip_in_bytes(target, data.as_bytes())
     }
 
     fn until(what: impl Fn() -> bool) -> bool {
@@ -1063,5 +1112,90 @@ mod tests {
 
         assert!(res.is_none(), "trickling INCR transfer should time out");
         assert!(elapsed < Duration::from_secs(1), "INCR transfer took too long: {elapsed:?}");
+    }
+
+    fn make_test_png(w: u32, h: u32, pixel: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(pixel));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        png
+    }
+
+    #[test]
+    fn pick_content_prefers_image_over_text_and_supports_plain_text() {
+        let png = make_test_png(3, 2, [10, 20, 30, 255]);
+        // When both image/png and text are offered, image wins so browser/screenshot copies paste as an image.
+        let got = pick_content(&[UTF8, PNG], |f| match f {
+            UTF8 => Some(b"https://example.com/pic.png".to_vec()),
+            PNG => Some(png.clone()),
+            _ => None,
+        });
+        assert!(matches!(got, Some(Content::Png(ref p)) if p == &png));
+
+        // Non-PNG image (JPEG) is decoded to RGBA when no PNG is offered.
+        let rgb = image::RgbImage::from_pixel(4, 3, image::Rgb([200, 100, 50]));
+        let mut jpg = Vec::new();
+        rgb.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+        let got = pick_content(&[JPEG, TEXT_PLAIN_BARE], |f| match f {
+            JPEG => Some(jpg.clone()),
+            TEXT_PLAIN_BARE => Some(b"fallback".to_vec()),
+            _ => None,
+        });
+        assert!(matches!(got, Some(Content::Rgba { w: 4, h: 3, ref rgba }) if rgba.len() == 4 * 3 * 4));
+
+        // Plain text (including bare text/plain and STRING) is picked when no image is present; whitespace-only is ignored.
+        let got = pick_content(&[TEXT_PLAIN_BARE], |_| Some(b"hello world".to_vec()));
+        assert!(matches!(got, Some(Content::Text(ref t)) if t == "hello world"));
+        let got = pick_content(&[STRING], |_| Some(b"   \n\t ".to_vec()));
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn pasted_png_writes_unique_file_and_reopens_with_image_crate() {
+        let png = make_test_png(4, 4, [12, 34, 56, 255]);
+        let Some(Content::Png(bytes)) = pick_content(&[PNG], |f| (f == PNG).then(|| png.clone())) else {
+            panic!("expected Content::Png");
+        };
+
+        let dir = std::env::temp_dir().join(format!("rf-linux-clip-paste-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = crate::platform::fileops::unique_name(&dir, "Captura 2026-12-17 09.30.12", ".png");
+        std::fs::write(&p1, &bytes).unwrap();
+        let p2 = crate::platform::fileops::unique_name(&dir, "Captura 2026-12-17 09.30.12", ".png");
+        assert_ne!(p1, p2);
+        std::fs::write(&p2, &bytes).unwrap();
+
+        let reopened = image::open(&p1).unwrap().into_rgba8();
+        assert_eq!(reopened.dimensions(), (4, 4));
+        assert_eq!(reopened.get_pixel(0, 0).0, [12, 34, 56, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn x11_real_xclip_png_and_text_paste_roundtrip() {
+        if !xvfb() {
+            return;
+        }
+        let png = make_test_png(5, 3, [90, 180, 45, 255]);
+        let seq = sequence();
+        let _xclip = xclip_in_bytes(PNG, &png);
+        assert!(until(|| sequence() != seq));
+        assert!(until(|| !has_files() && can_paste()));
+        let Some(Content::Png(got)) = get_content(0).unwrap() else {
+            panic!("expected Content::Png from xclip");
+        };
+        let reopened = image::load_from_memory(&got).unwrap().into_rgba8();
+        assert_eq!(reopened.dimensions(), (5, 3));
+        assert_eq!(reopened.get_pixel(2, 1).0, [90, 180, 45, 255]);
+        drop(_xclip);
+
+        let seq = sequence();
+        let _xclip_txt = xclip_in(TEXT_PLAIN_BARE, "texto plano xclip");
+        assert!(until(|| sequence() != seq));
+        assert!(until(|| !has_files() && can_paste()));
+        assert!(matches!(get_content(0).unwrap(), Some(Content::Text(ref t)) if t == "texto plano xclip"));
     }
 }
