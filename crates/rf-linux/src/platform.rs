@@ -1525,8 +1525,43 @@ pub mod fileops {
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
-    pub fn rename(_path: &Path, _new_name: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+        if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains(['/', '\0']) {
+            anyhow::bail!("invalid file name: {new_name:?}");
+        }
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("cannot rename root path: {}", path.display()))?;
+        let old_name = path.file_name().ok_or_else(|| anyhow::anyhow!("path has no file name: {}", path.display()))?;
+        let to = parent.join(new_name);
+        if old_name == std::ffi::OsStr::new(new_name) {
+            std::fs::symlink_metadata(path)?;
+            return Ok(true);
+        }
+        let same_case_insensitive_entry = || -> bool {
+            use std::os::unix::fs::MetadataExt;
+            let old_s = old_name.to_string_lossy();
+            if old_s.to_lowercase() != new_name.to_lowercase() {
+                return false;
+            }
+            match (std::fs::symlink_metadata(path), std::fs::symlink_metadata(&to)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino() && (a.is_dir() || a.nlink() == 1),
+                _ => false,
+            }
+        };
+        match rename_no_replace(path, &to) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && same_case_insensitive_entry() => {
+                std::fs::rename(path, &to)?;
+                Ok(true)
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) => {
+                if std::fs::symlink_metadata(&to).is_ok() && !same_case_insensitive_entry() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+                }
+                std::fs::rename(path, &to)?;
+                Ok(true)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
     pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::ffi::CString;
@@ -4060,4 +4095,99 @@ pub mod window {
     pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
     pub fn raise_no_activate(_hwnd: isize) {}
     pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::fileops;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rf-linux-rename-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn rename_file_spaces_accents_case_extension_and_undo() {
+        let d = scratch("cases");
+        let orig = d.join("nota.txt");
+        std::fs::write(&orig, b"contenido").unwrap();
+
+        // Plain rename with spaces and accents
+        assert!(fileops::rename(&orig, "Mi archivo áéíóú ñ.txt").unwrap());
+        let accented = d.join("Mi archivo áéíóú ñ.txt");
+        assert!(!orig.exists());
+        assert_eq!(std::fs::read(&accented).unwrap(), b"contenido");
+
+        // Extension-only change
+        assert!(fileops::rename(&accented, "Mi archivo áéíóú ñ.md").unwrap());
+        let md = d.join("Mi archivo áéíóú ñ.md");
+        assert!(!accented.exists());
+        assert_eq!(std::fs::read(&md).unwrap(), b"contenido");
+
+        // Case-only change
+        assert!(fileops::rename(&md, "MI ARCHIVO ÁÉÍÓÚ Ñ.MD").unwrap());
+        let upper = d.join("MI ARCHIVO ÁÉÍÓÚ Ñ.MD");
+        assert!(!md.exists());
+        assert_eq!(std::fs::read(&upper).unwrap(), b"contenido");
+
+        // Undo back to original name (same path as Ctrl+Z in undo.rs)
+        assert!(fileops::rename(&upper, "nota.txt").unwrap());
+        assert!(!upper.exists());
+        assert_eq!(std::fs::read(&orig).unwrap(), b"contenido");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_folder_preserves_contents() {
+        let d = scratch("dir");
+        let old_dir = d.join("carpeta vieja");
+        std::fs::create_dir(&old_dir).unwrap();
+        std::fs::write(old_dir.join("dentro.txt"), b"ok").unwrap();
+
+        assert!(fileops::rename(&old_dir, "carpeta nueva").unwrap());
+        let new_dir = d.join("carpeta nueva");
+        assert!(!old_dir.exists());
+        assert!(new_dir.is_dir());
+        assert_eq!(std::fs::read(new_dir.join("dentro.txt")).unwrap(), b"ok");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_refuses_existing_target_and_invalid_names() {
+        let d = scratch("errors");
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        let broken = d.join("roto");
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        std::os::unix::fs::symlink(d.join("no-existe"), &broken).unwrap();
+
+        assert!(fileops::rename(&a, "b.txt").is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+        assert_eq!(std::fs::read(&b).unwrap(), b"B");
+
+        // On case-sensitive filesystems, renaming "a.txt" onto an existing "A.txt" must fail without overwriting.
+        let upper_a = d.join("A.txt");
+        if std::fs::OpenOptions::new().write(true).create_new(true).open(&upper_a).is_ok() {
+            std::fs::write(&upper_a, b"UPPER").unwrap();
+            assert!(fileops::rename(&a, "A.txt").is_err());
+            assert_eq!(std::fs::read(&a).unwrap(), b"A");
+            assert_eq!(std::fs::read(&upper_a).unwrap(), b"UPPER");
+        }
+
+        assert!(fileops::rename(&a, "roto").is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+
+        for bad in ["", ".", "..", "sub/name.txt", "a\0b"] {
+            assert!(fileops::rename(&a, bad).is_err(), "should reject {bad:?}");
+        }
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
