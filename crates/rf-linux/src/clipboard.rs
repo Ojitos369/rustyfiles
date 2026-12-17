@@ -39,6 +39,12 @@ pub enum Content {
 const LIMIT: Duration = Duration::from_secs(2);
 /// Total deadline for an INCR transfer so a trickling owner cannot stall the clipboard thread indefinitely.
 const INCR_LIMIT: Duration = Duration::from_secs(10);
+/// Hard cap on raw clipboard payloads (X11 property, INCR, wl-paste) so giant copies cannot exhaust RAM.
+const MAX_CLIPBOARD_BYTES: usize = 128 * 1024 * 1024;
+/// Hard cap on decoded image allocations via `image::Limits`.
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+/// Timeout for `wl-paste` invocations so a hung Wayland owner cannot freeze clipboard reads.
+const WL_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 static HAS_FILES: AtomicBool = AtomicBool::new(false);
@@ -75,9 +81,26 @@ pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer
     call(|w| w.get_files())
 }
 
-/// What a clipboard without files gives a folder: text first (as on Windows), else a PNG picture.
+/// What a clipboard without files gives a folder: a picture first (PNG, JPEG, WebP, BMP), else plain text.
+/// Image decoding runs on the caller's background thread rather than inside the single X11 `Worker` thread.
 pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> {
-    call(|w| w.get_content())
+    match call(|w| w.content_source())? {
+        ContentSource::OursPng(png) => Ok(Some(Content::Png(png))),
+        ContentSource::Formats(formats) => {
+            pick_content_checked(&formats, |f| {
+                let fmt = f.to_string();
+                match call(move |w| w.read_content_format(&fmt)) {
+                    Ok(res) => res,
+                    Err(_) => Err(ReadErr::TimedOut),
+                }
+            })
+        }
+    }
+}
+
+/// Whether the clipboard backend is connected to an X11 server (false on pure Wayland / headless).
+pub fn uses_x11() -> bool {
+    call(|w| w.x.is_some()).unwrap_or(false)
 }
 
 pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
@@ -197,36 +220,142 @@ fn read_files_consistent<S, T: PartialEq>(
     None
 }
 
-/// Picks a picture first (PNG or another image MIME type decoded to RGBA), and plain text only when no picture is offered
-/// (so copying an image with alt-text/URL from a browser pastes the image, not a .txt).
-fn pick_content(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Content> {
-    if formats.contains(&PNG)
-        && let Some(d) = fetch(PNG)
-        && !d.is_empty()
-    {
-        return Some(Content::Png(d));
-    }
-    for f in [JPEG, WEBP, BMP] {
-        if formats.contains(&f)
-            && let Some(d) = fetch(f)
-            && !d.is_empty()
-            && let Ok(img) = image::load_from_memory(&d)
-        {
-            let rgba = img.into_rgba8();
-            return Some(Content::Rgba { w: rgba.width(), h: rgba.height(), rgba: rgba.into_raw() });
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadErr {
+    TooLarge(usize),
+    TimedOut,
+}
+
+impl std::fmt::Display for ReadErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadErr::TooLarge(max) => write!(f, "clipboard content exceeds {} MiB limit", max / (1024 * 1024)),
+            ReadErr::TimedOut => write!(f, "timed out reading from clipboard"),
         }
     }
-    for f in [UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE, STRING] {
-        if formats.contains(&f)
-            && let Some(d) = fetch(f)
-        {
-            let text = String::from_utf8_lossy(&d).into_owned();
-            if !text.trim().is_empty() {
-                return Some(Content::Text(text));
+}
+
+enum DecodeErr {
+    Limit(anyhow::Error),
+    Invalid(anyhow::Error),
+}
+
+fn decode_image_limited(data: &[u8], expected: image::ImageFormat) -> Result<image::DynamicImage, DecodeErr> {
+    decode_image_with_limits(data, expected, MAX_CLIPBOARD_BYTES, MAX_DECODE_ALLOC)
+}
+
+fn decode_image_with_limits(
+    data: &[u8],
+    expected: image::ImageFormat,
+    max_bytes: usize,
+    max_alloc: u64,
+) -> Result<image::DynamicImage, DecodeErr> {
+    if data.len() > max_bytes {
+        return Err(DecodeErr::Limit(anyhow::anyhow!(
+            "clipboard image exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), expected);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader.decode().map_err(|e| match e {
+        image::ImageError::Limits(le) => DecodeErr::Limit(anyhow::anyhow!("clipboard image exceeds memory limit: {le}")),
+        other => DecodeErr::Invalid(anyhow::Error::new(other)),
+    })
+}
+
+/// Decodes clipboard text: truncates at the first NUL byte (as on Windows), decodes X11 `STRING` as ISO-8859-1
+/// (Latin-1 per ICCCM) and UTF-8 targets as UTF-8, and rejects empty or whitespace-only text.
+fn decode_text(format: &str, data: &[u8]) -> Option<String> {
+    let raw = match data.iter().position(|&b| b == 0) {
+        Some(i) => &data[..i],
+        None => data,
+    };
+    let text = if format == STRING {
+        raw.iter().map(|&b| char::from(b)).collect::<String>()
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Picks a picture first (validated PNG or another image MIME type decoded to RGBA with memory limits), and plain text
+/// only when no valid picture is offered (so copying an image with alt-text/URL from a browser pastes the image, not a .txt).
+fn pick_content_checked(
+    formats: &[&str],
+    mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>, ReadErr>,
+) -> anyhow::Result<Option<Content>> {
+    let mut limit_err: Option<anyhow::Error> = None;
+    if formats.contains(&PNG) {
+        match fetch(PNG) {
+            Ok(Some(d)) if !d.is_empty() => match decode_image_limited(&d, image::ImageFormat::Png) {
+                Ok(_) => return Ok(Some(Content::Png(d))),
+                Err(DecodeErr::Limit(e)) => {
+                    log::warn!("clipboard: PNG exceeds limit: {e:#}");
+                    limit_err = Some(e);
+                }
+                Err(DecodeErr::Invalid(e)) => {
+                    log::warn!("clipboard: ignoring corrupt PNG: {e:#}");
+                }
+            },
+            Err(e) => {
+                log::warn!("clipboard: PNG read failed: {e}");
+                limit_err = Some(anyhow::anyhow!("{e}"));
+            }
+            _ => {}
+        }
+    }
+    for (mime, fmt) in [(JPEG, image::ImageFormat::Jpeg), (WEBP, image::ImageFormat::WebP), (BMP, image::ImageFormat::Bmp)] {
+        if formats.contains(&mime) {
+            match fetch(mime) {
+                Ok(Some(d)) if !d.is_empty() => match decode_image_limited(&d, fmt) {
+                    Ok(img) => {
+                        let rgba = img.into_rgba8();
+                        return Ok(Some(Content::Rgba { w: rgba.width(), h: rgba.height(), rgba: rgba.into_raw() }));
+                    }
+                    Err(DecodeErr::Limit(e)) => {
+                        log::warn!("clipboard: {mime} exceeds limit: {e:#}");
+                        limit_err = Some(e);
+                    }
+                    Err(DecodeErr::Invalid(e)) => {
+                        log::warn!("clipboard: ignoring corrupt {mime}: {e:#}");
+                    }
+                },
+                Err(e) => {
+                    log::warn!("clipboard: {mime} read failed: {e}");
+                    limit_err = Some(anyhow::anyhow!("{e}"));
+                }
+                _ => {}
             }
         }
     }
-    None
+    for f in [UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE, STRING] {
+        if formats.contains(&f) {
+            match fetch(f) {
+                Ok(Some(d)) => {
+                    if let Some(text) = decode_text(f, &d) {
+                        return Ok(Some(Content::Text(text)));
+                    }
+                }
+                Err(e) => {
+                    log::warn!("clipboard: {f} read failed: {e}");
+                    limit_err = Some(anyhow::anyhow!("{e}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(err) = limit_err {
+        return Err(err);
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+fn pick_content(formats: &[&str], mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Content> {
+    pick_content_checked(formats, |f| Ok(fetch(f))).ok().flatten()
 }
 
 /// The cache the cheap calls read.
@@ -261,6 +390,12 @@ impl Job {
     }
 }
 
+enum ContentSource {
+    OursPng(Vec<u8>),
+    Formats(Vec<&'static str>),
+}
+
+/// The formats we know among what another program offers.
 enum Msg {
     Job(Job),
     Event(Event),
@@ -500,19 +635,31 @@ impl Worker {
         }
     }
 
-    fn get_content(&mut self) -> Option<Content> {
-        let ours = |w: &Self| match &w.ours {
-            Some(Ours::Png(png)) => Some(Content::Png(png.clone())),
-            _ => None,
+    fn content_source(&mut self) -> ContentSource {
+        let ours_png = |w: &Self| match &w.ours {
+            Some(Ours::Png(png)) => ContentSource::OursPng(png.clone()),
+            _ => ContentSource::Formats(Vec::new()),
         };
         if self.x.is_none() {
-            return wl::formats().map_or_else(|| ours(self), |f| pick_content(&f, wl::read));
+            return match wl::formats() {
+                Some(f) => ContentSource::Formats(f),
+                None => ours_png(self),
+            };
         }
         if self.ours.is_some() {
-            return ours(self);
+            return ours_png(self);
         }
-        let formats = self.formats(LIMIT);
-        pick_content(&formats, |f| self.read(f))
+        ContentSource::Formats(self.formats(LIMIT))
+    }
+
+    fn read_content_format(&mut self, format: &str) -> Result<Option<Vec<u8>>, ReadErr> {
+        if self.x.is_none() {
+            return wl::read_checked(format);
+        }
+        let Some(atom) = self.x.as_ref().and_then(|x| x.known().into_iter().find(|(f, _)| *f == format)).map(|(_, a)| a) else {
+            return Ok(None);
+        };
+        self.convert_with_limits(atom, LIMIT, INCR_LIMIT, MAX_CLIPBOARD_BYTES).map(|opt| opt.map(|(_, d)| d))
     }
 
     /// The formats another program's clipboard offers that we know (its TARGETS).
@@ -531,39 +678,67 @@ impl Worker {
 
     /// Asks the clipboard's owner for `target` and reads the answer, in pieces (INCR) when it is large.
     fn convert(&mut self, target: Atom, limit: Duration) -> Option<(Atom, Vec<u8>)> {
-        self.convert_with_incr_limit(target, limit, INCR_LIMIT)
+        self.convert_with_limits(target, limit, INCR_LIMIT, MAX_CLIPBOARD_BYTES).ok().flatten()
     }
 
+    #[cfg(test)]
     fn convert_with_incr_limit(&mut self, target: Atom, limit: Duration, incr_limit: Duration) -> Option<(Atom, Vec<u8>)> {
-        let x = self.x.as_ref()?;
+        self.convert_with_limits(target, limit, incr_limit, MAX_CLIPBOARD_BYTES).ok().flatten()
+    }
+
+    fn convert_with_limits(
+        &mut self,
+        target: Atom,
+        limit: Duration,
+        incr_limit: Duration,
+        max_bytes: usize,
+    ) -> Result<Option<(Atom, Vec<u8>)>, ReadErr> {
+        let Some(x) = self.x.as_ref() else { return Ok(None) };
         let (conn, win, prop) = (x.conn.clone(), x.win, x.atoms.RF_CLIP);
         let (clipboard, incr) = (x.atoms.CLIPBOARD, x.atoms.INCR);
-        conn.delete_property(win, prop).ok()?;
-        conn.convert_selection(win, clipboard, target, prop, CURRENT_TIME).ok()?;
-        let Event::SelectionNotify(n) = self.wait(limit, |_, e| {
+        if conn.delete_property(win, prop).is_err() || conn.convert_selection(win, clipboard, target, prop, CURRENT_TIME).is_err() {
+            return Ok(None);
+        }
+        let Some(Event::SelectionNotify(n)) = self.wait(limit, |_, e| {
             matches!(e, Event::SelectionNotify(n) if n.requestor == win && n.selection == clipboard && n.target == target)
-        })?
+        })
         else {
-            return None;
+            return Err(ReadErr::TimedOut);
         };
         if n.property == NONE {
-            return None;
+            return Ok(None);
         }
-        let reply = conn.get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()?;
+        let Ok(cookie) = conn.get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4) else { return Ok(None) };
+        let Ok(reply) = cookie.reply() else { return Ok(None) };
         if reply.type_ != incr {
-            return Some((reply.type_, reply.value));
+            if reply.value.len() > max_bytes {
+                log::warn!("clipboard X11 transfer exceeded {} bytes limit", max_bytes);
+                return Err(ReadErr::TooLarge(max_bytes));
+            }
+            return Ok(Some((reply.type_, reply.value)));
         }
         // INCR: the owner writes the data in pieces, each after we delete the last one, and ends with an empty one.
-        // Bound the whole transfer by `incr_limit` so a trickling owner cannot reset the timeout forever.
+        // Bound the whole transfer by `incr_limit` and `max_bytes` so a trickling or huge owner cannot stall or OOM us.
         let _ = conn.flush();
         let incr_end = Instant::now() + incr_limit;
         let mut data = Vec::new();
         loop {
-            let left = incr_end.checked_duration_since(Instant::now())?;
-            self.wait(left.min(limit), |_, e| matches!(e, Event::PropertyNotify(p) if p.window == win && p.atom == prop && p.state == Property::NEW_VALUE))?;
-            let part = conn.get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()?;
+            let Some(left) = incr_end.checked_duration_since(Instant::now()) else {
+                return Err(ReadErr::TimedOut);
+            };
+            if self.wait(left.min(limit), |_, e| matches!(e, Event::PropertyNotify(p) if p.window == win && p.atom == prop && p.state == Property::NEW_VALUE)).is_none() {
+                return Err(ReadErr::TimedOut);
+            }
+            let Ok(cookie) = conn.get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4) else { return Ok(None) };
+            let Ok(part) = cookie.reply() else { return Ok(None) };
             if part.value.is_empty() {
-                return Some((part.type_, data));
+                return Ok(Some((part.type_, data)));
+            }
+            if data.len().saturating_add(part.value.len()) > max_bytes {
+                log::warn!("clipboard X11 INCR transfer exceeded {} bytes limit", max_bytes);
+                let _ = conn.delete_property(win, prop);
+                let _ = conn.flush();
+                return Err(ReadErr::TooLarge(max_bytes));
             }
             data.extend_from_slice(&part.value);
             let _ = conn.flush();
@@ -689,12 +864,97 @@ impl X {
 /// Wayland session; a native wl_data_device client is the upgrade.
 mod wl {
     use super::*;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::io::{Read, Write};
+    use std::process::{Command, ExitStatus, Stdio};
 
-    fn run(cmd: &mut Command) -> Option<Vec<u8>> {
-        let out = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-        out.status.success().then_some(out.stdout)
+    fn read_capped<R: Read>(mut r: R, max_bytes: usize) -> Result<Vec<u8>, ReadErr> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => return Ok(out),
+                Ok(n) => {
+                    if out.len().saturating_add(n) > max_bytes {
+                        return Err(ReadErr::TooLarge(max_bytes));
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(out),
+            }
+        }
+    }
+
+    pub(super) fn run_with_limits(
+        cmd: &mut Command,
+        timeout: Duration,
+        max_bytes: usize,
+        capture_stderr: bool,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, ExitStatus)>, ReadErr> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() });
+        let Ok(mut child) = cmd.spawn() else { return Ok(None) };
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let out = read_capped(stdout, max_bytes);
+            let err = stderr.map(|s| read_capped(s, 4096).unwrap_or_default()).unwrap_or_default();
+            let _ = tx.send((out, err));
+        });
+
+        let deadline = Instant::now() + timeout;
+        let (out_res, err_bytes) = match rx.recv_timeout(timeout) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(ReadErr::TimedOut);
+            }
+        };
+
+        let out_bytes = match out_res {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(e);
+            }
+        };
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader.join();
+                        return Err(ReadErr::TimedOut);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Ok(None);
+                }
+            }
+        };
+        let _ = reader.join();
+        Ok(Some((out_bytes, err_bytes, status)))
+    }
+
+    fn run(cmd: &mut Command) -> Result<Option<Vec<u8>>, ReadErr> {
+        match run_with_limits(cmd, WL_TIMEOUT, MAX_CLIPBOARD_BYTES, false)? {
+            Some((out, _, status)) if status.success() => Ok(Some(out)),
+            _ => Ok(None),
+        }
     }
 
     /// wl-copy forks a child that keeps serving the clipboard: with its output left open, waiting for that output would
@@ -727,7 +987,9 @@ mod wl {
         }
     }
 
-    /// The formats we know among what the clipboard offers; `None` when wl-paste is missing or fails (e.g. no compositor).
+    /// The formats we know among what the clipboard offers:
+    /// - `Some(vec)` when the Wayland clipboard answered (including `Some(vec![])` when the clipboard is empty),
+    /// - `None` when `wl-paste` is missing or cannot reach a compositor (fall back to in-memory `self.ours`).
     pub(super) fn formats() -> Option<Vec<&'static str>> {
         if !crate::on_path("wl-paste") {
             return None;
@@ -738,7 +1000,16 @@ mod wl {
     }
 
     pub(super) fn formats_from(cmd: &mut Command) -> Option<Vec<&'static str>> {
-        let out = run(cmd)?;
+        let (out, err, status) = run_with_limits(cmd, WL_TIMEOUT, 1024 * 1024, true).ok()??;
+        if !status.success() {
+            let err_text = String::from_utf8_lossy(&err).to_ascii_lowercase();
+            // wl-paste exits 1 with "Nothing is copied" / "No selection" when the compositor is reachable
+            // and the clipboard is genuinely empty: return Some([]) so stale in-memory `self.ours` is not returned.
+            if err_text.contains("nothing is copied") || err_text.contains("no selection") {
+                return Some(Vec::new());
+            }
+            return None;
+        }
         let list = String::from_utf8_lossy(&out);
         let offered: Vec<&str> = list.lines().map(str::trim).collect();
         Some([GNOME, URI_LIST, KDE_CUT, UTF8, TEXT_PLAIN, TEXT_PLAIN_BARE, STRING, PNG, JPEG, WEBP, BMP]
@@ -748,6 +1019,10 @@ mod wl {
     }
 
     pub(super) fn read(format: &str) -> Option<Vec<u8>> {
+        read_checked(format).ok().flatten()
+    }
+
+    pub(super) fn read_checked(format: &str) -> Result<Option<Vec<u8>>, ReadErr> {
         run(Command::new("wl-paste").args(["--no-newline", "--type", format]))
     }
 }
@@ -1182,6 +1457,93 @@ mod tests {
         assert_eq!(reopened.dimensions(), (4, 4));
         assert_eq!(reopened.get_pixel(0, 0).0, [12, 34, 56, 255]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_png_falls_back_to_next_image_or_text() {
+        let rgb = image::RgbImage::from_pixel(3, 2, image::Rgb([10, 20, 30]));
+        let mut jpg = Vec::new();
+        rgb.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+
+        // Corrupt PNG must not be chosen when a valid JPEG is available.
+        let got = pick_content(&[PNG, JPEG], |f| match f {
+            PNG => Some(b"not-a-valid-png".to_vec()),
+            JPEG => Some(jpg.clone()),
+            _ => None,
+        });
+        assert!(matches!(got, Some(Content::Rgba { w: 3, h: 2, .. })));
+
+        // Corrupt PNG with only plain text falls back to text.
+        let got = pick_content(&[PNG, UTF8], |f| match f {
+            PNG => Some(b"\x89PNG\r\n\x1a\ncorrupt".to_vec()),
+            UTF8 => Some(b"fallback text".to_vec()),
+            _ => None,
+        });
+        assert!(matches!(got, Some(Content::Text(ref t)) if t == "fallback text"));
+
+        // Corrupt PNG alone returns None.
+        let got = pick_content(&[PNG], |_| Some(b"garbage".to_vec()));
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn string_target_decodes_latin1_and_rejects_nul_only_text() {
+        // ICCCM STRING is ISO-8859-1 (Latin-1): 0xF1 = 'ñ', 0xE9 = 'é'.
+        let got = pick_content(&[STRING], |_| Some(b"ni\xf1o caf\xe9\0ignored".to_vec()));
+        assert!(matches!(got, Some(Content::Text(ref t)) if t == "niño café"), "got: {:?}", got.as_ref().map(|_| "non-none"));
+
+        // Leading NUL or whitespace-before-NUL must be discarded instead of creating a 1-byte NUL file.
+        assert!(pick_content(&[UTF8], |_| Some(b"\0".to_vec())).is_none());
+        assert!(pick_content(&[STRING], |_| Some(b"   \0after".to_vec())).is_none());
+    }
+
+    #[test]
+    fn decode_image_and_pick_content_enforce_limits() {
+        let png = make_test_png(32, 32, [1, 2, 3, 255]);
+        // Raw byte cap trips DecodeErr::Limit.
+        assert!(matches!(
+            decode_image_with_limits(&png, image::ImageFormat::Png, 8, MAX_DECODE_ALLOC),
+            Err(DecodeErr::Limit(_))
+        ));
+        // Decoded allocation cap trips DecodeErr::Limit (32*32*4 = 4096 bytes > 64 bytes).
+        assert!(matches!(
+            decode_image_with_limits(&png, image::ImageFormat::Png, MAX_CLIPBOARD_BYTES, 64),
+            Err(DecodeErr::Limit(_))
+        ));
+
+        // Oversized or timed-out read surfaces a clear error when no other format succeeds.
+        let err = pick_content_checked(&[PNG], |_| Err(ReadErr::TooLarge(MAX_CLIPBOARD_BYTES))).err().expect("expected TooLarge error");
+        assert!(err.to_string().contains("128 MiB"), "unexpected error: {err}");
+        let err = pick_content_checked(&[UTF8], |_| Err(ReadErr::TimedOut)).err().expect("expected TimedOut error");
+        assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn wl_run_enforces_byte_limit_and_timeout() {
+        let start = Instant::now();
+        let mut slow = std::process::Command::new("sleep");
+        slow.arg("5");
+        let res = wl::run_with_limits(&mut slow, Duration::from_millis(120), 1024, false);
+        assert_eq!(res.unwrap_err(), ReadErr::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let mut flood = std::process::Command::new("sh");
+        flood.args(["-c", "head -c 65536 /dev/zero"]);
+        let res = wl::run_with_limits(&mut flood, Duration::from_secs(2), 4096, false);
+        assert_eq!(res.unwrap_err(), ReadErr::TooLarge(4096));
+    }
+
+    #[test]
+    fn wayland_empty_clipboard_does_not_return_stale_ours() {
+        let (_tx, rx) = mpsc::channel();
+        let files = odd_paths();
+        let w = Worker { rx, later: Vec::new(), x: None, ours: Some(Ours::Files(files, Transfer::Copy)), stale: false };
+
+        let mut empty = std::process::Command::new("sh");
+        empty.args(["-c", "echo 'Nothing is copied' >&2; exit 1"]);
+        let formats = wl::formats_from(&mut empty);
+        assert_eq!(formats, Some(Vec::new()));
+        assert_eq!(w.get_files_no_x(formats, |_| None), None);
     }
 
     #[test]
