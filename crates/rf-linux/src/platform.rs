@@ -1273,20 +1273,60 @@ pub mod fileactions {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .ok_or_else(|| anyhow::anyhow!("cannot find the user's data folder"))?;
         let dest = install_font_into(path, &base.join("fonts"))?;
-        // fc-cache is optional: apps rescan the folder on their own without it
-        let _ = std::process::Command::new("fc-cache").arg("-f").arg(dest.parent().unwrap_or(&base))
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        // fc-cache is optional (apps rescan the folder on their own), so it gets ten seconds and is then dropped
+        if let Ok(mut child) = std::process::Command::new("fc-cache").arg("-f").arg(dest.parent().unwrap_or(&base))
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+        {
+            let start = std::time::Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(None) if start.elapsed() < std::time::Duration::from_secs(10) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Ok(None) | Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Ok(Some(_)) => break,
+                }
+            }
+        }
         Ok(dest)
     }
 
+    /// Copies the font into `dir` under a name that is free (`F.ttf`, then `F (2).ttf`...), never over another
+    /// file and never through a link: the copy is made with `create_new`. A font that is already there with
+    /// the same bytes is not copied again.
     fn install_font_into(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
         let name = path.file_name().ok_or_else(|| anyhow::anyhow!("not a font file"))?;
         std::fs::create_dir_all(dir)?;
-        let dest = dir.join(name);
-        if dest != path {
-            std::fs::copy(path, &dest)?;
+        let first = dir.join(name);
+        if first == path {
+            return Ok(first);
         }
-        Ok(dest)
+        let bytes = std::fs::read(path)?;
+        let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        for n in 1..=999 {
+            let dest = if n == 1 { first.clone() } else { dir.join(format!("{stem} ({n}){ext}")) };
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    if let Err(e) = f.write_all(&bytes) {
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(e.into());
+                    }
+                    return Ok(dest);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // a regular file with the same bytes: already installed
+                    if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) && std::fs::read(&dest).is_ok_and(|b| b == bytes) {
+                        return Ok(dest);
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("too many fonts with this name in the fonts folder")
     }
 
     #[cfg(test)]
@@ -1300,6 +1340,24 @@ pub mod fileactions {
             let got = super::install_font_into(&f, &d.join("home/fonts")).unwrap();
             assert_eq!(std::fs::read(got).unwrap(), b"font");
             assert!(super::install_font_into(&d.join("missing.ttf"), &d.join("home/fonts")).is_err());
+            // same bytes: already installed, same path back
+            assert_eq!(super::install_font_into(&f, &d.join("home/fonts")).unwrap(), d.join("home/fonts/My.ttf"));
+            // different bytes under the same name: the old one is kept, the new one gets a free name
+            let g = d.join("other/My.ttf");
+            std::fs::create_dir_all(g.parent().unwrap()).unwrap();
+            std::fs::write(&g, b"another font").unwrap();
+            let second = super::install_font_into(&g, &d.join("home/fonts")).unwrap();
+            assert_eq!(second, d.join("home/fonts/My (2).ttf"));
+            assert_eq!(std::fs::read(d.join("home/fonts/My.ttf")).unwrap(), b"font");
+            assert_eq!(std::fs::read(&second).unwrap(), b"another font");
+            // a link in the way (even a dangling one) is never written through
+            let victim = d.join("victim");
+            std::os::unix::fs::symlink(&victim, d.join("home/fonts/Link.ttf")).unwrap();
+            let h = d.join("other/Link.ttf");
+            std::fs::write(&h, b"x").unwrap();
+            let third = super::install_font_into(&h, &d.join("home/fonts")).unwrap();
+            assert_eq!(third, d.join("home/fonts/Link (2).ttf"));
+            assert!(!victim.exists());
             let _ = std::fs::remove_dir_all(&d);
         }
     }
