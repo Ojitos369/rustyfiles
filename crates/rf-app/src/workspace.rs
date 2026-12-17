@@ -786,6 +786,9 @@ pub struct Workspace {
     drag_hover_tab: Option<(usize, u64)>,
     /// Files are being dragged over the window: the sidebar shows its "drop here to pin" row.
     sidebar_ext_drag: bool,
+    /// In-window floating drag preview on Linux while `ExternalPaths` is dragged over the window.
+    #[cfg(not(windows))]
+    drag_preview: Option<crate::drag_preview::DragPreviewState>,
     /// Folders dragged over a pinned place's top or bottom edge: they are pinned before (`false`) or after (`true`) it, where a
     /// line shows, as in Explorer's Quick access. Over the rest of the row they go into that folder.
     pin_insert: Option<(PathBuf, bool)>,
@@ -2195,6 +2198,8 @@ impl Workspace {
             tab_anim_serial: 0,
             drag_hover_tab: None,
             sidebar_ext_drag: false,
+            #[cfg(not(windows))]
+            drag_preview: None,
             pin_insert: None,
             pin_drag_dirs: None,
             pin_header_drop: None,
@@ -10007,6 +10012,10 @@ impl Render for Workspace {
             self.focus_active(window, cx);
         }
         let p = Palette::for_window(window);
+        #[cfg(not(windows))]
+        if !cx.has_active_drag() && self.drag_preview.is_some() {
+            self.drag_preview = None;
+        }
         // (the Open / Save window is matte, see `Palette::matte`, unless the material is Mica: Mica shows the wallpaper's colour, never
         // the program the window opens over, and a user missed it there, issue 226)
         // (or when the user wants the window's own material there too, HyperGlass included: Settings › Advanced)
@@ -10278,6 +10287,17 @@ impl Render for Workspace {
         let cards = (surface == crate::transfer_view::Surface::Card)
             .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, cx))
             .flatten();
+        #[cfg(not(windows))]
+        let linux_toast = (self.picker.is_none()).then(|| {
+            crate::status_center::linux_op_toast(
+                &self.ops,
+                &p,
+                if show_statusbar { 44.0 } else { 12.0 },
+                surface == crate::transfer_view::Surface::Card,
+                surface == crate::transfer_view::Surface::Strip,
+                cx,
+            )
+        }).flatten();
         let status = self.render_statusbar(&p, strip_bar_w, cx);
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
         let star_strip = (self.picker.is_none() && crate::installer::star_due(cx.global::<crate::settings::Settings>())).then(|| {
@@ -10853,6 +10873,25 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, _| this.toggle_always_on_top(window)))
             .on_action(cx.listener(|this, _: &ToggleCompactOverlay, window, cx| this.toggle_compact(window, cx)))
+            .when(cfg!(not(windows)), |d| {
+                #[cfg(not(windows))]
+                {
+                    d.on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        if crate::drag_preview::update_from_move(&mut this.drag_preview, ev.event.position, ev.drag(cx).paths()) {
+                            cx.notify();
+                        }
+                    }))
+                    .on_drop(cx.listener(|this, _: &ExternalPaths, _, cx| {
+                        if this.drag_preview.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                }
+                #[cfg(windows)]
+                {
+                    d
+                }
+            })
             .on_action(cx.listener(|_, _: &ToggleSingleClick, _, cx| {
                 crate::settings::update(cx, |s| s.single_click = next_click_pref(s.single_click));
             }))
@@ -11015,6 +11054,16 @@ impl Render for Workspace {
                             }).child(main_row))
                             // the floating card of a running operation (Settings → Aktarım ilerlemesi → Yüzen kart)
                             .children(cards)
+                            .when(cfg!(not(windows)), |d| {
+                                #[cfg(not(windows))]
+                                {
+                                    d.children(linux_toast)
+                                }
+                                #[cfg(windows)]
+                                {
+                                    d
+                                }
+                            })
                             .children(tip_strip)
                             .children(star_strip)
                             .children(donate_strip)
@@ -11162,6 +11211,16 @@ impl Render for Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(br)
             }))
+            .when(cfg!(not(windows)), |d| {
+                #[cfg(not(windows))]
+                {
+                    d.children(self.drag_preview.as_ref().and_then(|st| crate::drag_preview::render(st, &p)))
+                }
+                #[cfg(windows)]
+                {
+                    d
+                }
+            })
     }
 }
 

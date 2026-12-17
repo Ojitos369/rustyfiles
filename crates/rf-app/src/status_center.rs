@@ -880,6 +880,8 @@ pub fn start_with_id(
                     notify_in(cx, &entity, xfer::CARD_CANCELLED_MS + 100);
                     notify_in(cx, &entity, xfer::CARD_DONE_MS + 100);
                     notify_in(cx, &entity, xfer::RING_FADE_MS + 100);
+                    #[cfg(not(windows))]
+                    notify_in(cx, &entity, LINUX_TOAST_MS + 100);
                 });
                 break;
             }
@@ -3170,4 +3172,192 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
             )
             .into_any_element(),
     )
+}
+
+#[cfg(not(windows))]
+pub const LINUX_TOAST_MS: u64 = 2800;
+
+#[cfg(not(windows))]
+pub fn should_show_linux_toast(
+    phase: &OpPhase,
+    dismissed: bool,
+    ended_elapsed_ms: Option<u64>,
+    stage_hidden: bool,
+    brief_noticed_or_asking: bool,
+    surface_is_card: bool,
+    surface_is_strip: bool,
+) -> bool {
+    if dismissed {
+        return false;
+    }
+    let active = match phase {
+        OpPhase::Running => true,
+        OpPhase::Done | OpPhase::Cancelled => ended_elapsed_ms.is_some_and(|ms| ms < LINUX_TOAST_MS),
+        OpPhase::Failed(_) => true,
+    };
+    if !active {
+        return false;
+    }
+    if surface_is_card && !stage_hidden {
+        return false;
+    }
+    if surface_is_strip && matches!(phase, OpPhase::Running) && brief_noticed_or_asking {
+        return false;
+    }
+    true
+}
+
+/// Compact Linux operation toast for fast (<600 ms) or recently completed operations
+/// (copy, move, paste, delete, extract) that `transfer_view` hides or clears immediately.
+#[cfg(not(windows))]
+pub fn linux_op_toast(
+    ops: &Entity<Ops>,
+    p: &Palette,
+    bottom: f32,
+    surface_is_card: bool,
+    surface_is_strip: bool,
+    cx: &App,
+) -> Option<AnyElement> {
+    let o = ops.read(cx);
+    if o.open {
+        return None;
+    }
+    let op = o.ops.iter().rev().find(|op| {
+        let ended_ms = op.ended.map(|e| e.elapsed().as_millis() as u64);
+        let v = op.view();
+        should_show_linux_toast(
+            &op.phase,
+            op.dismissed,
+            ended_ms,
+            v.stage == xfer::Stage::Hidden,
+            v.brief.noticed || v.brief.asking,
+            surface_is_card,
+            surface_is_strip,
+        )
+    })?;
+    let v = op.view();
+    let id = v.id;
+    let green: Hsla = gpui_kit::rgb(0x30D158).into();
+    let (icon, accent, subtitle) = match &v.phase {
+        OpPhase::Running => {
+            let pct = v.frac.map(|f| format!(" · {}", crate::i18n::pct(f * 100.0))).unwrap_or_default();
+            (L::LoaderCircle, p.accent, format!("{}{pct}", v.words))
+        }
+        OpPhase::Done => (L::CircleCheck, green, t!("Tamamlandı").to_string()),
+        OpPhase::Cancelled => (L::CircleSlash, p.text_secondary, t!("İptal edildi").to_string()),
+        OpPhase::Failed(why) => (L::CircleAlert, p.danger, why.clone()),
+    };
+    let ops_open = ops.clone();
+    let ops_dismiss = ops.clone();
+    let ops_undo = ops.clone();
+    Some(
+        div()
+            .absolute()
+            .bottom(px(bottom))
+            .right(px(16.))
+            .child(
+                h_flex()
+                    .id(("linux-op-toast", id as usize))
+                    .max_w(px(360.))
+                    .gap_2()
+                    .pl_3()
+                    .pr_2()
+                    .py_2()
+                    .items_center()
+                    .rounded(theme::RADIUS)
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(accent.opacity(0.65))
+                    .shadow_lg()
+                    .occlude()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        let owner = window.window_handle();
+                        ops_open.update(cx, |o, cx| o.show_center(owner, cx));
+                    })
+                    .child(Icon::new(icon).size(px(15.)).text_color(accent))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(v.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .when(v.can_undo && v.phase == OpPhase::Done, |d| {
+                        d.child(
+                            div()
+                                .id(("linux-toast-undo", id as usize))
+                                .px_2()
+                                .py_1()
+                                .rounded(theme::RADIUS_SM)
+                                .text_xs()
+                                .border_1()
+                                .border_color(p.border)
+                                .hover(|s| s.bg(p.hover))
+                                .child(t!("Geri al"))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    crate::undo::undo(cx);
+                                    ops_undo.update(cx, |o, cx| o.dismiss(id, cx));
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("linux-toast-close", id as usize))
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme::RADIUS_SM)
+                            .text_color(p.text_secondary)
+                            .hover(|s| s.bg(p.hover).text_color(p.text))
+                            .child(Icon::new(L::X).size(px(12.)))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                ops_dismiss.update(cx, |o, cx| o.dismiss(id, cx));
+                            }),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+#[cfg(all(test, not(windows)))]
+mod linux_toast_tests {
+    use super::{LINUX_TOAST_MS, OpPhase, should_show_linux_toast};
+
+    #[test]
+    fn fast_and_completed_ops_show_toast_without_duplicating_card_or_strip() {
+        // Fast (<600ms) running op in StatusBar mode shows toast.
+        assert!(should_show_linux_toast(&OpPhase::Running, false, None, true, false, false, true));
+        // Long (>=600ms) running op in StatusBar mode is already on the strip.
+        assert!(!should_show_linux_toast(&OpPhase::Running, false, None, true, true, false, true));
+        // Finished fast op shows toast for LINUX_TOAST_MS, then hides.
+        assert!(should_show_linux_toast(&OpPhase::Done, false, Some(200), true, false, false, true));
+        assert!(!should_show_linux_toast(&OpPhase::Done, false, Some(LINUX_TOAST_MS), true, false, false, true));
+        // Card mode already showing the card does not duplicate with a toast.
+        assert!(!should_show_linux_toast(&OpPhase::Done, false, Some(200), false, true, true, false));
+        // Failed op stays visible until dismissed.
+        assert!(should_show_linux_toast(&OpPhase::Failed("err".into()), false, Some(60_000), false, false, false, true));
+        assert!(!should_show_linux_toast(&OpPhase::Failed("err".into()), true, Some(100), false, false, false, true));
+    }
 }
