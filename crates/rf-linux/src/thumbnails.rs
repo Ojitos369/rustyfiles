@@ -28,10 +28,34 @@ fn ext_of(path: &Path) -> Option<String> {
     path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
 }
 
+/// 16 random hex digits (kernel `getrandom`; clock and counter if that fails) for temp names that must not be guessed.
+pub fn rand_hex() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let mut b = [0u8; 8];
+    let ok = unsafe { libc::getrandom(b.as_mut_ptr().cast(), 8, 0) } == 8;
+    let mut v = u64::from_le_bytes(b);
+    if !ok {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        v = t ^ (u64::from(std::process::id()) << 32) ^ N.fetch_add(0x9E37_79B9, Ordering::Relaxed);
+    }
+    format!("{v:016x}")
+}
+
+/// Decoder limits shared by every picture read: a 256 MiB allocation cap and a 16k x 16k size cap.
+pub fn limits() -> image::Limits {
+    let mut l = image::Limits::default();
+    l.max_alloc = Some(256 * 1024 * 1024);
+    l.max_image_width = Some(16384);
+    l.max_image_height = Some(16384);
+    l
+}
+
 /// The picture, turned the way its EXIF says, as RGBA.
 pub fn open_oriented(path: &Path) -> anyhow::Result<image::RgbaImage> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    decoder.set_limits(limits())?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);

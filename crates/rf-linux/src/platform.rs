@@ -1475,6 +1475,10 @@ pub mod fileinfo {
             }
             set_attrs(&p, set, clear)?;
             count += 1;
+            // Never descend through a symlink (root or nested): its target is outside the selected folder.
+            if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
             if let Ok(rd) = std::fs::read_dir(&p) {
                 for entry in rd.flatten() {
                     let child = entry.path();
@@ -1517,6 +1521,25 @@ pub mod fileinfo {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn set_attrs_tree_does_not_follow_symlinked_dirs() {
+            let base = std::env::temp_dir().join(format!("rf-attrtree-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let outside = base.join("outside");
+            let inside = base.join("inside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&inside).unwrap();
+            let victim = outside.join("v.txt");
+            std::fs::write(&victim, b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
+            let rootlink = base.join("rootlink");
+            std::os::unix::fs::symlink(&outside, &rootlink).unwrap();
+            set_attrs_tree(&inside, READONLY, 0, &|| false).unwrap();
+            set_attrs_tree(&rootlink, READONLY, 0, &|| false).unwrap();
+            assert_ne!(std::fs::metadata(&victim).unwrap().mode() & 0o200, 0, "target of a symlink was chmod-ed");
+            let _ = std::fs::remove_dir_all(&base);
+        }
 
         #[test]
         fn info_reads_size_timestamps_and_readonly_hidden_attrs() {
@@ -3724,39 +3747,120 @@ pub mod rotate {
     }
     pub fn next_orientation(cur: u16, _clockwise: bool) -> u16 { cur }
 
-    /// Turns the picture a quarter and writes it back through a temp file in the same folder (so a failure
-    /// never leaves a half-written picture). The turn is baked into the pixels, so any EXIF orientation is
-    /// applied first and the saved file has none; a JPEG is re-encoded (quality 95) and loses its EXIF block.
+    /// Turns the picture a quarter and writes it back through a private temp file in the same folder (created
+    /// with `create_new`, so it never truncates or follows anything), then renames it over the real file (a
+    /// symlink is resolved first, so the link stays a link). The turn is baked into the pixels, so any EXIF
+    /// orientation is applied first. Permissions and modified time are kept. A JPEG is re-encoded (quality 95);
+    /// its EXIF (orientation reset to 1, the embedded thumbnail and pixel-size tags are left as they were) and
+    /// ICC profile segments are copied across. Read-only files are refused.
     pub fn rotate(path: &Path, clockwise: bool) -> anyhow::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         anyhow::ensure!(can_rotate(path), "this file type cannot be rotated");
-        let img = image::DynamicImage::ImageRgba8(crate::thumbnails::open_oriented(path)?);
+        let real = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&real)?;
+        anyhow::ensure!(meta.is_file(), "this file type cannot be rotated");
+        anyhow::ensure!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o222 != 0, "the file is read-only");
+        let original = std::fs::read(&real)?;
+        let img = image::DynamicImage::ImageRgba8(crate::thumbnails::open_oriented(&real)?);
         let img = if clockwise { img.rotate90() } else { img.rotate270() };
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
-        let tmp = path.with_file_name(format!(".{name}.rf-rotate.tmp"));
-        let written = (|| -> anyhow::Result<()> {
-            let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-            match ext(path).as_str() {
-                "png" => img.write_to(&mut out, image::ImageFormat::Png)?,
-                "bmp" => img.write_to(&mut out, image::ImageFormat::Bmp)?,
-                _ => {
-                    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
-                    img.to_rgb8().write_with_encoder(enc)?;
-                }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        match ext(&real).as_str() {
+            "png" => img.write_to(&mut bytes, image::ImageFormat::Png)?,
+            "bmp" => img.write_to(&mut bytes, image::ImageFormat::Bmp)?,
+            _ => {
+                let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+                img.to_rgb8().write_with_encoder(enc)?;
             }
-            std::io::Write::flush(&mut out)?;
+        }
+        let mut bytes = bytes.into_inner();
+        if !matches!(ext(&real).as_str(), "png" | "bmp") {
+            bytes = jpeg_keep_metadata(&original, bytes);
+        }
+        drop(original);
+        let name = real.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+        let (mut file, tmp) = (0..20)
+            .find_map(|_| {
+                let t = real.with_file_name(format!(".{name}.{}.rf-rotate.tmp", crate::thumbnails::rand_hex()));
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&t).ok().map(|f| (f, t))
+            })
+            .ok_or_else(|| anyhow::anyhow!("cannot create a temporary file next to the picture"))?;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(&bytes)?;
+            file.set_permissions(meta.permissions())?;
+            if let Ok(m) = meta.modified() {
+                file.set_modified(m)?;
+            }
+            file.sync_all()?;
+            std::fs::rename(&tmp, &real)?;
             Ok(())
         })();
-        if let Err(e) = written {
+        if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
         }
-        if let Ok(meta) = std::fs::metadata(path) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        result
+    }
+
+    /// Copies the EXIF (APP1) and ICC (APP2) segments of `old` into the fresh JPEG `new`, with the EXIF
+    /// orientation set back to 1 because the pixels are already turned. Anything unparsable leaves `new` as is.
+    fn jpeg_keep_metadata(old: &[u8], new: Vec<u8>) -> Vec<u8> {
+        let segs = |d: &[u8]| -> Vec<(u8, usize, usize)> {
+            let mut v = Vec::new();
+            let mut i = 2;
+            while i + 4 <= d.len() && d[i] == 0xFF && (0xE0..=0xEF).contains(&d[i + 1]) {
+                let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+                if len < 2 || i + 2 + len > d.len() {
+                    break;
+                }
+                v.push((d[i + 1], i, i + 2 + len));
+                i += 2 + len;
+            }
+            v
+        };
+        if old.len() < 4 || old[..2] != [0xFF, 0xD8] || new.len() < 4 || new[..2] != [0xFF, 0xD8] {
+            return new;
         }
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            anyhow::Error::from(e)
-        })
+        let mut keep = Vec::new();
+        for (m, s, e) in segs(old) {
+            let body = &old[s + 4..e];
+            if m == 0xE1 && body.starts_with(b"Exif\0\0") {
+                let mut seg = old[s..e].to_vec();
+                reset_exif_orientation(&mut seg[10..]);
+                keep.extend_from_slice(&seg);
+            } else if m == 0xE2 && body.starts_with(b"ICC_PROFILE\0") {
+                keep.extend_from_slice(&old[s..e]);
+            }
+        }
+        if keep.is_empty() {
+            return new;
+        }
+        let at = segs(&new).into_iter().find(|(m, ..)| *m == 0xE0).map_or(2, |(_, _, e)| e);
+        let mut out = Vec::with_capacity(new.len() + keep.len());
+        out.extend_from_slice(&new[..at]);
+        out.extend_from_slice(&keep);
+        out.extend_from_slice(&new[at..]);
+        out
+    }
+
+    /// Sets the orientation tag (0x0112) of an EXIF TIFF block to 1, in place.
+    fn reset_exif_orientation(tiff: &mut [u8]) {
+        if tiff.len() < 8 {
+            return;
+        }
+        let le = match &tiff[..2] { b"II" => true, b"MM" => false, _ => return };
+        let r16 = |b: &[u8], o: usize| -> Option<u16> { let x = [*b.get(o)?, *b.get(o + 1)?]; Some(if le { u16::from_le_bytes(x) } else { u16::from_be_bytes(x) }) };
+        let r32 = |b: &[u8], o: usize| -> Option<u32> { let x = [*b.get(o)?, *b.get(o + 1)?, *b.get(o + 2)?, *b.get(o + 3)?]; Some(if le { u32::from_le_bytes(x) } else { u32::from_be_bytes(x) }) };
+        let Some(ifd) = r32(tiff, 4) else { return };
+        let ifd = ifd as usize;
+        let Some(n) = r16(tiff, ifd) else { return };
+        for k in 0..n as usize {
+            let e = ifd + 2 + k * 12;
+            if r16(tiff, e) == Some(0x0112) && e + 10 <= tiff.len() {
+                let one = if le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
+                tiff[e + 8..e + 10].copy_from_slice(&one);
+                return;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -3778,6 +3882,64 @@ pub mod rotate {
             }
             assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
             assert!(!can_rotate(&d.join("missing.png")));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// A tiny JPEG with an Exif block (orientation 6) and an ICC segment spliced in after the JFIF header.
+        fn jpeg_with_exif_and_icc(p: &Path) {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90);
+            image::RgbImage::from_pixel(4, 2, image::Rgb([9, 9, 200])).write_with_encoder(enc).unwrap();
+            let j = buf.into_inner();
+            let mut tiff = b"MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+            tiff.extend_from_slice(b"");
+            let seg = |m: u8, body: &[u8]| { let mut v = vec![0xFF, m]; v.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes()); v.extend_from_slice(body); v };
+            let mut exif = b"Exif\0\0".to_vec();
+            exif.extend_from_slice(&tiff);
+            let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+            icc.extend_from_slice(b"FAKEPROFILE");
+            let at = 2 + 2 + u16::from_be_bytes([j[4], j[5]]) as usize;
+            assert_eq!(j[3], 0xE0);
+            let mut out = j[..at].to_vec();
+            out.extend(seg(0xE1, &exif));
+            out.extend(seg(0xE2, &icc));
+            out.extend_from_slice(&j[at..]);
+            std::fs::write(p, out).unwrap();
+        }
+
+        #[test]
+        fn rotate_is_safe_for_links_modes_times_and_metadata() {
+            use std::os::unix::fs::PermissionsExt;
+            let d = std::env::temp_dir().join(format!("rf-rot2-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let real = d.join("real.jpg");
+            jpeg_with_exif_and_icc(&real);
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400 * 30);
+            std::fs::File::options().write(true).open(&real).unwrap().set_modified(old).unwrap();
+            let link = d.join("link.jpg");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            // a stale predictable temp name must not be touched
+            std::fs::write(d.join(".real.jpg.rf-rotate.tmp"), b"keep").unwrap();
+            rotate(&link, true).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "link was replaced by a file");
+            assert_eq!(std::fs::read(d.join(".real.jpg.rf-rotate.tmp")).unwrap(), b"keep");
+            let m = std::fs::metadata(&real).unwrap();
+            assert_eq!(m.permissions().mode() & 0o777, 0o640);
+            assert_eq!(m.modified().unwrap(), old);
+            let out = std::fs::read(&real).unwrap();
+            assert!(out.windows(11).any(|w| w == b"FAKEPROFILE"), "ICC lost");
+            let ex = out.windows(6).position(|w| w == b"Exif\0\0").expect("EXIF lost");
+            assert_eq!(&out[ex + 6 + 18..ex + 6 + 20], &[0, 1], "orientation not reset");
+            // 4x2 turned once by EXIF (6 = rotate 90) then once more by us: 4x2 again
+            assert_eq!(image::image_dimensions(&real).unwrap(), (4, 2));
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+            // read-only: refused, untouched
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let before = std::fs::read(&real).unwrap();
+            assert!(rotate(&real, true).is_err());
+            assert_eq!(std::fs::read(&real).unwrap(), before);
             let _ = std::fs::remove_dir_all(&d);
         }
 
