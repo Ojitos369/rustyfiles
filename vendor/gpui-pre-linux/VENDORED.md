@@ -9,7 +9,8 @@ manager or from our own window, brought only the first of them, and nothing said
 
 The second change: `src/wayland_bridge.rs` (public as `gpui_linux::wayland_bridge`) and its handling in
 `src/linux/wayland/client.rs` (`handle_bridge_request`, the `BridgeDrag`/`BridgeSelection` data sources, the
-`Selection` event and the pointer release that ends a drag that never started) plus two accessors in
+`Selection` event, the pointer release that ends a drag that never started, and the trimming of old offers, which no
+longer destroys the current clipboard's offer) plus `offer_id`, `set_own` and `connection` in
 `src/linux/wayland/clipboard.rs`. On Wayland only the client that owns the window may start a drag or take the
 clipboard, and the compositor tells only the focused client what the clipboard holds; rustyfiles' rf-linux uses this
 door to drag files out of the window and to read, watch and fill the clipboard with its files (all types it offers

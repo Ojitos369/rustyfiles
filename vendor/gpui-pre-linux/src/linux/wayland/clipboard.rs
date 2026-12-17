@@ -174,6 +174,29 @@ impl Clipboard {
         self.current_primary_offer = data_offer;
     }
 
+    /// The current clipboard offer's id (kept alive while it is the clipboard).
+    pub fn offer_id(&self) -> Option<wayland_client::backend::ObjectId> {
+        use wayland_client::Proxy;
+        self.current_offer.as_ref().map(|o| o.inner.id())
+    }
+
+    /// What gpui reads back from the clipboard rustyfiles set through the bridge: its text, else its PNG.
+    pub fn set_own(&mut self, offers: &[(String, Vec<u8>)]) {
+        let find = |m: &str| offers.iter().find(|(t, _)| t == m).map(|(_, b)| b.clone());
+        self.contents = ALLOWED_TEXT_MIME_TYPES
+            .iter()
+            .find_map(|m| find(m))
+            .map(|b| ClipboardItem::new_string(String::from_utf8_lossy(&b).into_owned()))
+            .or_else(|| {
+                find(ImageFormat::Png.mime_type()).map(|bytes| {
+                    let id = hash(&bytes);
+                    ClipboardItem {
+                        entries: vec![ClipboardEntry::Image(Image { format: ImageFormat::Png, bytes, id })],
+                    }
+                })
+            });
+    }
+
     pub fn connection(&self) -> Connection {
         self.connection.clone()
     }

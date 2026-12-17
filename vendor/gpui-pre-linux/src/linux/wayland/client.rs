@@ -773,6 +773,10 @@ impl WaylandClientStatePtr {
                     for (mime_type, _) in &offers {
                         source.offer(mime_type.clone());
                     }
+                    // gpui's own reads (a paste into a text field) run on this thread: with its mark offered they take
+                    // the same content from memory instead of waiting on a pipe only this thread can fill.
+                    state.clipboard.set_own(&offers);
+                    source.offer(state.clipboard.self_mime());
                     device.set_selection(Some(&source), serial.as_raw());
                     state.bridge_selection = Some((source, offers));
                 }
@@ -2988,8 +2992,15 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             wl_data_device::Event::DataOffer { id: data_offer } => {
                 state.data_offers.push(DataOffer::new(data_offer));
                 if state.data_offers.len() > 2 {
-                    // At most we store a clipboard offer and a drag and drop offer.
-                    state.data_offers.remove(0).inner.destroy();
+                    // At most we store a clipboard offer and a drag and drop offer. (rustyfiles: never the current
+                    // clipboard's, or a few drags over the window left it dead and every paste read nothing.)
+                    let current = state.clipboard.offer_id();
+                    let oldest = state
+                        .data_offers
+                        .iter()
+                        .position(|o| Some(o.inner.id()) != current)
+                        .unwrap_or(0);
+                    state.data_offers.remove(oldest).inner.destroy();
                 }
             }
             wl_data_device::Event::Selection { id: data_offer } => {

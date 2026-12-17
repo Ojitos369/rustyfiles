@@ -590,7 +590,7 @@ impl Drop for SourceWindow<'_> {
 
 fn run_xdnd_drag(mut payload: DragPayload, copy_only: bool) -> anyhow::Result<DropEffect> {
     // On Wayland only gpui's own connection may start a drag (it owns the window and the press's serial).
-    // Without it (gpui on XWayland, or a compositor without a data device) the X11 drag below is tried, as before.
+    // Without it (gpui on XWayland, or a compositor without a data device) no drag starts, as before.
     if is_wayland_session() {
         if let Some(result) = wl_drag::run(&mut payload, copy_only) {
             return result;
