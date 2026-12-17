@@ -3605,10 +3605,19 @@ pub mod recycle {
         let trash = home_trash()?;
         delete_by_keys_in(&trash, keys)
     }
-    pub fn empty(_confirm: bool) -> anyhow::Result<()> {
+    /// `confirm == true` asks the backend to ask the user (Windows shows its own question); there is no such
+    /// question here, so that call is refused instead of deleting without anyone being asked. The interface's
+    /// own callers ask first and pass `false`.
+    pub fn empty(confirm: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(!confirm, "emptying the trash needs a confirmation this backend cannot show");
         let trash = home_trash()?;
         trash.empty()?;
         Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn empty_that_wants_a_confirmation_does_nothing_and_errors() {
+        assert!(empty(true).is_err());
     }
     pub fn info() -> anyhow::Result<(u64, u64)> {
         let trash = home_trash()?;
