@@ -1,5 +1,6 @@
 //! Dragging files out of the window on Linux.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -164,7 +165,7 @@ pub(crate) fn allowed_effects() -> u32 {
 
 /// Returns `(ctrl, shift, alt)` held at the drop. Uses the last pointer sample saved by our own
 /// outgoing drag when one is running or just dropped; for drags arriving from another program,
-/// queries X11 directly on a short-lived connection (returning all `false` without X11).
+/// queries X11 over a thread-local cached connection (returning all `false` without X11).
 pub fn drop_keys() -> (bool, bool, bool) {
     let raw = RECENT_DROP_STATE.load(Ordering::SeqCst);
     if raw != 0 {
@@ -178,16 +179,36 @@ pub fn drop_keys() -> (bool, bool, bool) {
     if is_wayland_session() {
         return (false, false, false);
     }
-    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
-        return (false, false, false);
-    };
-    let Some(screen) = conn.setup().roots.get(screen_num) else {
-        return (false, false, false);
-    };
-    let Some(ptr) = conn.query_pointer(screen.root).ok().and_then(|c| c.reply().ok()) else {
-        return (false, false, false);
-    };
-    keys_from_mask(ptr.mask)
+    query_x11_drop_keys()
+}
+
+fn query_x11_drop_keys() -> (bool, bool, bool) {
+    thread_local! {
+        static X11_POINTER: RefCell<Option<(RustConnection, Window)>> = const { RefCell::new(None) };
+    }
+    X11_POINTER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+                return (false, false, false);
+            };
+            let Some(root) = conn.setup().roots.get(screen_num).map(|s| s.root) else {
+                return (false, false, false);
+            };
+            *guard = Some((conn, root));
+        }
+        let Some((conn, root)) = guard.as_ref() else {
+            return (false, false, false);
+        };
+        match conn.query_pointer(*root).ok().and_then(|c| c.reply().ok()) {
+            Some(ptr) => keys_from_mask(ptr.mask),
+            None => {
+                // Connection dropped or timed out: clear cache so the next call can reconnect.
+                *guard = None;
+                (false, false, false)
+            }
+        }
+    })
 }
 
 fn keys_from_mask(mask: KeyButMask) -> (bool, bool, bool) {
