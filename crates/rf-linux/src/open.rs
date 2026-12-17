@@ -192,22 +192,23 @@ fn classify_target(path: &Path) -> anyhow::Result<ClassifiedTarget> {
     }
 }
 
-/// Refuses to execute scripts, binaries, `.desktop` launchers, or `.AppImage` files on double-click.
+/// Refuses to run `.desktop` launchers, `.AppImage` files and native binaries (ELF with an exec bit) on double-click.
+/// Scripts and media are handed to the desktop as usual: on NTFS/exFAT/network mounts every file has the exec bit, so the
+/// bit alone says nothing (a video there must open), and a `.sh` opens in the user's editor like any text.
 fn check_not_executable(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<()> {
     if meta.is_dir() {
         return Ok(());
     }
-    let has_exec_bit = (meta.permissions().mode() & 0o111) != 0;
     let is_exec_ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "desktop" | "appimage" | "sh" | "bash" | "zsh"
-            )
-        });
-    if has_exec_bit || is_exec_ext {
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "desktop" | "appimage"));
+    let is_elf_exec = (meta.permissions().mode() & 0o111) != 0 && {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"\x7fELF"
+    };
+    if is_exec_ext || is_elf_exec {
         anyhow::bail!("Archivo ejecutable: confirma antes de ejecutar {}", path.display());
     }
     Ok(())
@@ -1692,7 +1693,7 @@ mod tests {
     }
 
     #[test]
-    fn open_blocks_executables_scripts_desktop_and_appimage_but_allows_directories() {
+    fn open_blocks_binaries_desktop_and_appimage_but_allows_media_scripts_and_directories() {
         let d = scratch("exec-guard");
         let bin = d.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1703,18 +1704,27 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         open_with_env_path(&sub, Some(bin.as_os_str()), None).unwrap();
 
-        // Executable bit on regular file must be blocked.
+        // A native binary (ELF + exec bit) must be blocked.
         let bin_file = d.join("tool");
-        write_executable(&bin_file, "#!/bin/sh\necho pwn\n");
+        std::fs::write(&bin_file, b"\x7fELF\x02\x01\x01\0").unwrap();
+        std::fs::set_permissions(&bin_file, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let e1 = open_with_env_path(&bin_file, Some(bin.as_os_str()), None).unwrap_err();
         assert!(e1.to_string().contains("Archivo ejecutable: confirma"), "{e1}");
 
-        // Non-executable .desktop, .AppImage, .sh must also be blocked.
-        for name in ["evil.desktop", "app.AppImage", "run.sh"] {
+        // .desktop and .AppImage are blocked even without the exec bit.
+        for name in ["evil.desktop", "app.AppImage"] {
             let f = d.join(name);
             std::fs::write(&f, b"data").unwrap();
             let err = open_with_env_path(&f, Some(bin.as_os_str()), None).unwrap_err();
             assert!(err.to_string().contains("Archivo ejecutable: confirma"), "{name}: {err}");
+        }
+
+        // Media and scripts open, even with the exec bit set (NTFS/exFAT mounts mark everything executable).
+        for name in ["movie.mp4", "run.sh", "notes.txt"] {
+            let f = d.join(name);
+            std::fs::write(&f, b"data").unwrap();
+            std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            open_with_env_path(&f, Some(bin.as_os_str()), None).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
 
         let _ = std::fs::remove_dir_all(&d);
