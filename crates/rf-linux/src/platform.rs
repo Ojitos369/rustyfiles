@@ -1267,7 +1267,42 @@ pub mod fileactions {
         if worked { Ok(()) } else { Err(first_error.unwrap_or_else(|| anyhow::anyhow!("the wallpaper was not set"))) }
     }
 
-    pub fn install_font_for_user(_path: &Path) -> anyhow::Result<PathBuf> { anyhow::bail!("not implemented on Linux yet") }
+    /// Copies a font into the user's font folder (`$XDG_DATA_HOME/fonts`) and refreshes fontconfig's cache.
+    pub fn install_font_for_user(path: &Path) -> anyhow::Result<PathBuf> {
+        let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .ok_or_else(|| anyhow::anyhow!("cannot find the user's data folder"))?;
+        let dest = install_font_into(path, &base.join("fonts"))?;
+        // fc-cache is optional: apps rescan the folder on their own without it
+        let _ = std::process::Command::new("fc-cache").arg("-f").arg(dest.parent().unwrap_or(&base))
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        Ok(dest)
+    }
+
+    fn install_font_into(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+        let name = path.file_name().ok_or_else(|| anyhow::anyhow!("not a font file"))?;
+        std::fs::create_dir_all(dir)?;
+        let dest = dir.join(name);
+        if dest != path {
+            std::fs::copy(path, &dest)?;
+        }
+        Ok(dest)
+    }
+
+    #[cfg(test)]
+    mod font_tests {
+        #[test]
+        fn font_is_copied_into_the_fonts_folder() {
+            let d = std::env::temp_dir().join(format!("rf-font-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            let f = d.join("My.ttf");
+            std::fs::write(&f, b"font").unwrap();
+            let got = super::install_font_into(&f, &d.join("home/fonts")).unwrap();
+            assert_eq!(std::fs::read(got).unwrap(), b"font");
+            assert!(super::install_font_into(&d.join("missing.ttf"), &d.join("home/fonts")).is_err());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 
     #[cfg(test)]
     mod wallpaper_tests {
@@ -3018,20 +3053,109 @@ pub mod look {
         pub enum PdfError { Password, Unreadable }
         impl std::fmt::Display for PdfError {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("PDF password error")
+                f.write_str(match self { PdfError::Password => "PDF password error", PdfError::Unreadable => "PDF cannot be read" })
             }
         }
         impl std::error::Error for PdfError {}
 
-        pub struct Pdf;
-        impl Pdf {
-            pub fn open(_path: &Path, _password: Option<&str>) -> anyhow::Result<Pdf> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+        /// A PDF read through poppler's `pdfinfo` and `pdftoppm` (no library is linked in); without them
+        /// `open` fails with a message that says what to install, and the viewer shows it.
+        pub struct Pdf {
+            path: std::path::PathBuf,
+            password: Option<String>,
+            pages: u32,
+        }
+
+        fn tool(name: &str, password: Option<&str>) -> std::process::Command {
+            let mut c = std::process::Command::new(name);
+            if let Some(p) = password {
+                c.arg("-upw").arg(p);
             }
-            pub fn page_count(&self) -> u32 { 0 }
-            pub fn page_size(&self, _index: u32) -> anyhow::Result<(f32, f32)> { Ok((0.0, 0.0)) }
-            pub fn render(&self, _index: u32, _width: u32) -> anyhow::Result<Bgra> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+            c.stdin(std::process::Stdio::null());
+            c
+        }
+
+        fn parse_pages(info: &str) -> Option<u32> {
+            info.lines().find_map(|l| l.strip_prefix("Pages:")).and_then(|v| v.trim().parse().ok())
+        }
+
+        fn parse_page_size(info: &str) -> Option<(f32, f32)> {
+            let rest = info.lines().find(|l| l.starts_with("Page") && l.contains("size:"))?.split("size:").nth(1)?;
+            let mut it = rest.split(" x ");
+            let w = it.next()?.trim().parse().ok()?;
+            let h = it.next()?.trim().split_whitespace().next()?.parse().ok()?;
+            Some((w, h))
+        }
+
+        impl Pdf {
+            pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
+                let out = tool("pdfinfo", password).arg(path).output().map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        anyhow::anyhow!("PDF preview needs poppler-utils (pdfinfo, pdftoppm) installed")
+                    } else {
+                        anyhow::Error::from(e)
+                    }
+                })?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    if err.contains("ncorrect password") {
+                        return Err(PdfError::Password.into());
+                    }
+                    return Err(anyhow::Error::from(PdfError::Unreadable).context(err.trim().to_string()));
+                }
+                let pages = parse_pages(&String::from_utf8_lossy(&out.stdout)).ok_or(PdfError::Unreadable)?;
+                Ok(Pdf { path: path.to_path_buf(), password: password.map(str::to_owned), pages })
+            }
+            pub fn page_count(&self) -> u32 { self.pages }
+            pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
+                let n = (index + 1).to_string();
+                let out = tool("pdfinfo", self.password.as_deref()).args(["-f", &n, "-l", &n]).arg(&self.path).output()?;
+                parse_page_size(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| anyhow::anyhow!("page {n} has no size"))
+            }
+            pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
+                let width = width.clamp(1, MAX_WIDTH);
+                let n = (index + 1).to_string();
+                let dir = std::env::temp_dir().join(format!("rf-pdf-{}-{}", std::process::id(), index));
+                std::fs::create_dir_all(&dir)?;
+                let root = dir.join("page");
+                let result = (|| -> anyhow::Result<Bgra> {
+                    let out = tool("pdftoppm", self.password.as_deref())
+                        .args(["-f", &n, "-l", &n, "-png", "-singlefile", "-scale-to-x", &width.to_string(), "-scale-to-y", "-1"])
+                        .arg(&self.path).arg(&root).output()?;
+                    anyhow::ensure!(out.status.success(), "pdftoppm: {}", String::from_utf8_lossy(&out.stderr).trim());
+                    let img = image::open(root.with_extension("png"))?.into_rgba8();
+                    Ok(crate::thumbnails::to_bgra(&img))
+                })();
+                let _ = std::fs::remove_dir_all(&dir);
+                result
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn parses_pdfinfo_output() {
+                assert_eq!(parse_pages("Title: x\nPages:           19\nEncrypted: no"), Some(19));
+                assert_eq!(parse_page_size("Page    1 size:  609.714 x 789.041 pts\nPage 1 rot: 0"), Some((609.714, 789.041)));
+                assert_eq!(parse_page_size("Page    1 size:  595 x 842 pts (A4)"), Some((595.0, 842.0)));
+            }
+
+            #[test]
+            fn opens_and_renders_a_pdf_when_poppler_is_installed() {
+                let f = Path::new("/usr/share/doc/shared-mime-info/shared-mime-info-spec.pdf");
+                if !f.exists() || std::process::Command::new("pdftoppm").arg("-v").output().is_err() {
+                    return;
+                }
+                let pdf = Pdf::open(f, None).unwrap();
+                assert!(pdf.page_count() > 1);
+                let (w, h) = pdf.page_size(0).unwrap();
+                assert!(w > 0.0 && h > w);
+                let img = pdf.render(0, 300).unwrap();
+                assert_eq!(img.width, 300);
+                assert!(img.height > 300);
+                assert!(Pdf::open(Path::new("/nonexistent.pdf"), None).is_err());
             }
         }
     }
