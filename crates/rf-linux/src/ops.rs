@@ -243,6 +243,26 @@ pub(crate) fn is_work_name(name: &str) -> bool {
     hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && (what == "part" || what == "old")
 }
 
+/// Work items of ours left in `dir` by a copy that never ended (a crash, a power cut) and older than
+/// a day, written to the log once per folder in a session. Never removed here: a `.old` can be the
+/// only version left of a replaced item.
+fn say_leftovers(dir: &Path) {
+    static SEEN: std::sync::Mutex<Option<HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+    if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(dir.to_path_buf()) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if !is_work_name(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let age = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(24 * 3600)) {
+            log::warn!("copy: left by a copy or move that did not end: {}", e.path().display());
+        }
+    }
+}
+
 /// An item of ours beside the destination (a file or folder being copied, audit finding 2). It
 /// goes away when dropped, on an error or a cancel, unless it was put in place.
 struct Part(Option<PathBuf>);
@@ -766,6 +786,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     }
     // (only now: a refused folder gets no new folder made inside it)
     std::fs::create_dir_all(dest_dir)?;
+    say_leftovers(dest_dir);
     let dest_id = id_of(&std::fs::metadata(dest_dir)?);
     // what goes where, and whether it may replace what is there; a copy into its own folder keeps both without asking (Explorer's "- Copy")
     let mut plan: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
