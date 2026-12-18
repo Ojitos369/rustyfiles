@@ -29,6 +29,15 @@ pub(crate) fn paths(list: &str) -> Vec<PathBuf> {
     list.lines().filter_map(|line| path(line.trim())).collect()
 }
 
+/// A command-line argument that may be a `file://` URI (a desktop entry's `%U`, or another program's "open with"): the path it
+/// names, percent-decoded; anything else (a plain path, `sftp://...`) as it came.
+pub fn file_uri_arg(arg: &str) -> String {
+    match path(arg) {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => arg.to_string(),
+    }
+}
+
 fn hostname() -> Option<&'static str> {
     static NAME: OnceLock<Option<String>> = OnceLock::new();
     NAME.get_or_init(|| {
@@ -86,6 +95,14 @@ mod tests {
         let list = uri_list(&files);
         assert!(list.starts_with("file:///home/me/a%20b.txt\r\n"), "{list}");
         assert_eq!(paths(&list), files);
+    }
+
+    #[test]
+    fn a_file_uri_argument_becomes_its_path() {
+        assert_eq!(file_uri_arg("file:///home/me/a%20b%23.txt"), "/home/me/a b#.txt");
+        assert_eq!(file_uri_arg("/home/me/a%20b"), "/home/me/a%20b");
+        assert_eq!(file_uri_arg("sftp://h/x%20y"), "sftp://h/x%20y");
+        assert_eq!(file_uri_arg("file://other-host.invalid/x"), "file://other-host.invalid/x");
     }
 
     #[test]
