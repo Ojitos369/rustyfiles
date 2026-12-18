@@ -44,6 +44,73 @@ pub struct SearchStats {
     /// Stopped because `max_results` was reached.
     pub truncated: bool,
     pub cancelled: bool,
+    /// Linux: directory records the kernel could not give (no name to show).
+    pub unreadable_entries: usize,
+    /// Linux: folders not entered because they were [`MAX_DEPTH`] levels down.
+    pub too_deep: usize,
+    /// Linux: folders not entered because they were met already (a bind mount of a folder above)
+    /// or are another file system of a kind nobody searches or that can hang (/proc, a network share).
+    pub skipped_mounts: usize,
+}
+
+impl SearchStats {
+    /// The words for a search that did not see everything, or `None` when it saw all it could.
+    pub fn partial_note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.skipped_dirs > 0 {
+            parts.push(format!("{} folders could not be read", self.skipped_dirs));
+        }
+        if self.unreadable_entries > 0 {
+            parts.push(format!("{} entries could not be read", self.unreadable_entries));
+        }
+        if self.too_deep > 0 {
+            parts.push(format!("{} folders were deeper than {MAX_DEPTH} levels", self.too_deep));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
+/// What the walk needs to know of a folder: where it lives (to enter each one once) and the kind of
+/// its file system.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DirId {
+    dev: u64,
+    ino: u64,
+    fs: i64,
+}
+
+fn dir_id(path: &Path) -> Option<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::ffi::OsStrExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+    let fs = if unsafe { libc::statfs(c.as_ptr(), &mut sf) } == 0 { sf.f_type as i64 } else { 0 };
+    Some(DirId { dev: m.dev(), ino: m.ino(), fs })
+}
+
+/// File systems a search does not walk into from another one (M3): kernel views with links into
+/// every process, and network or FUSE mounts whose reads can block in the kernel for minutes.
+/// A search whose root is already on one of them walks it (it stays on the same device).
+/// ponytail: FUSE also covers local ntfs-3g/exFAT-fuse drives, which a search from above skips;
+/// searching from the drive itself works. Told apart by the mount's fstype in /proc/self/mounts if it matters.
+fn hangs_or_pseudo(fs: i64, path: &Path) -> bool {
+    const PROC: i64 = 0x9fa0;
+    const SYSFS: i64 = 0x6265_6572;
+    const DEVPTS: i64 = 0x1cd1;
+    const TMPFS: i64 = 0x0102_1994;
+    const NFS: i64 = 0x6969;
+    const CIFS: i64 = 0xFF53_4D42;
+    const SMB2: i64 = 0xFE53_4D42;
+    const SMB: i64 = 0x517B;
+    const FUSE: i64 = 0x6573_5546;
+    const AUTOFS: i64 = 0x0187;
+    const CGROUP: i64 = 0x0027_e0eb;
+    const CGROUP2: i64 = 0x6367_7270;
+    const DEBUGFS: i64 = 0x6462_6720;
+    const TRACEFS: i64 = 0x7472_6163;
+    matches!(fs, PROC | SYSFS | DEVPTS | NFS | CIFS | SMB2 | SMB | FUSE | AUTOFS | CGROUP | CGROUP2 | DEBUGFS | TRACEFS)
+        || (fs == TMPFS && path.starts_with("/dev"))
 }
 
 /// Case-folded for matching, with the Turkish letters counting as their plain ones (see rf-win).
@@ -131,19 +198,32 @@ fn glob_match(p: &[char], n: &[char]) -> bool {
 /// polled before every entry. Hidden entries (a leading dot) are skipped, and hidden folders not
 /// entered, unless `include_hidden`. Blocking: call off the UI thread.
 pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<SearchHit>)) -> anyhow::Result<SearchStats> {
+    search_with(q, cancelled, on_batch, &dir_id)
+}
+
+fn search_with(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<SearchHit>), probe: &dyn Fn(&Path) -> Option<DirId>) -> anyhow::Result<SearchStats> {
     let root = crate::listing::resolve(&q.root);
     anyhow::ensure!(root.is_dir(), "folder not found: {}", q.root.display());
     let matcher = Matcher::new(&q.pattern);
     let mut st = SearchStats::default();
     let mut batch: Vec<SearchHit> = Vec::new();
     let mut sent_at = Instant::now();
-    // (records the kernel could not give: no name to show, but not dropped without a word, finding 8)
-    let mut unreadable = 0usize;
+    let root_dev = probe(&root).map(|r| r.dev);
+    // every folder entered, by device and inode: a bind mount of a folder above is a real folder,
+    // not a link, and walking it again went round until the depth cap (M3)
+    let mut visited: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     let mut stack: Vec<(PathBuf, usize)> = if q.max_results > 0 { vec![(root, 0)] } else { Vec::new() };
     'walk: while let Some((dir, depth)) = stack.pop() {
-        // the pseudo file systems are not files anyone looks for, and /proc holds links into every process
-        if dir == Path::new("/proc") || dir == Path::new("/sys") {
-            continue;
+        // (also before each folder: a read_dir on a slow disk is where the time goes)
+        if cancelled() {
+            st.cancelled = true;
+            break 'walk;
+        }
+        if let Some(id) = probe(&dir) {
+            if !visited.insert((id.dev, id.ino)) || (Some(id.dev) != root_dev && hangs_or_pseudo(id.fs, &dir)) {
+                st.skipped_mounts += 1;
+                continue;
+            }
         }
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -159,8 +239,9 @@ pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn 
                 st.cancelled = true;
                 break 'walk;
             }
+            // (records the kernel could not give: no name to show, but not dropped without a word, finding 8)
             let Ok(de) = item else {
-                unreadable += 1;
+                st.unreadable_entries += 1;
                 continue;
             };
             st.entries_scanned += 1;
@@ -171,8 +252,12 @@ pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn 
             }
             // file_type comes from the directory record and does not follow a link
             let ft = de.file_type().ok();
-            if ft.is_some_and(|t| t.is_dir()) && depth < MAX_DEPTH {
-                stack.push((de.path(), depth + 1));
+            if ft.is_some_and(|t| t.is_dir()) {
+                if depth < MAX_DEPTH {
+                    stack.push((de.path(), depth + 1));
+                } else {
+                    st.too_deep += 1;
+                }
             }
             if !matcher.is_match(&name) {
                 continue;
@@ -183,7 +268,9 @@ pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn 
             }
             let path = de.path();
             let link = ft.is_some_and(|t| t.is_symlink());
-            let entry = match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) {
+            // the entry itself, never what a link points at: a link to a dead NFS share or an autofs
+            // path blocked, or mounted it, only because its name matched (M3)
+            let entry = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => crate::listing::entry_from(&name, &meta, link),
                 Err(_) => crate::listing::bare_entry(&name, ft, link),
             };
@@ -199,8 +286,8 @@ pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn 
             sent_at = Instant::now();
         }
     }
-    if st.skipped_dirs > 0 || unreadable > 0 {
-        log::warn!("search {}: {} folders could not be read, {unreadable} entries could not be read", q.root.display(), st.skipped_dirs);
+    if let Some(note) = st.partial_note() {
+        log::warn!("search {}: {note}", q.root.display());
     }
     if st.cancelled {
         // a cancelled search delivers nothing more (as on Windows): the view has moved on
@@ -320,6 +407,59 @@ mod tests {
         let n = std::cell::Cell::new(0usize);
         let st = search(&q, &|| n.get() > 0, &mut |b| n.set(n.get() + b.len())).unwrap();
         assert!(st.cancelled && n.get() <= BATCH);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_met_twice_or_a_pseudo_mount_is_not_walked() {
+        // M3: a bind mount has no root here, so the probe says what a mount would: `a/bind` is the
+        // root again (same device and inode), `d` is a /proc on another device
+        let root = tree("bind");
+        std::fs::create_dir_all(root.join("a/bind/a/b/c")).unwrap();
+        std::fs::write(root.join("a/bind/a/b/c/deep_report.md"), b"x").unwrap();
+        let r = root.clone();
+        let probe = move |p: &Path| -> Option<DirId> {
+            if p == r || p == r.join("a/bind") {
+                Some(DirId { dev: 1, ino: 1, fs: 0xEF53 })
+            } else if p == r.join("d") {
+                Some(DirId { dev: 2, ino: 1, fs: 0x9fa0 })
+            } else {
+                dir_id(p).map(|i| DirId { dev: 1, ..i })
+            }
+        };
+        let q = SearchQuery { root: root.clone(), pattern: "report".into(), include_hidden: false, max_results: 100 };
+        let mut names = Vec::new();
+        let st = search_with(&q, &|| false, &mut |b| names.extend(b.into_iter().map(|h| h.path)), &probe).unwrap();
+        assert_eq!(st.skipped_mounts, 2, "{st:?}");
+        assert!(!names.iter().any(|p| p.starts_with(root.join("a/bind/a"))), "{names:?}");
+        assert!(!names.iter().any(|p| p.starts_with(root.join("d"))), "{names:?}");
+        assert!(names.contains(&root.join("a/b/c/deep_report.md")));
+        // the same /proc is walked when the search starts on it
+        let qd = SearchQuery { root: root.join("d"), pattern: "*".into(), include_hidden: false, max_results: 100 };
+        let mut n = 0;
+        let st = search_with(&qd, &|| false, &mut |b| n += b.len(), &probe).unwrap();
+        assert_eq!((st.skipped_mounts, n), (0, 2));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn too_deep_is_counted_and_a_link_s_target_is_not_read() {
+        let root = std::env::temp_dir().join(format!("rf-search-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut p = root.clone();
+        for _ in 0..=MAX_DEPTH + 1 {
+            p.push("d");
+        }
+        std::fs::create_dir_all(&p).unwrap();
+        // a link whose target cannot be read: listed as the link itself
+        std::os::unix::fs::symlink("/nonexistent/target_report", root.join("link_report")).unwrap();
+        let q = SearchQuery { root: root.clone(), pattern: "report".into(), include_hidden: false, max_results: 100 };
+        let mut hits = Vec::new();
+        let st = search(&q, &|| false, &mut |b| hits.extend(b)).unwrap();
+        assert!(st.too_deep >= 1, "{st:?}");
+        assert!(st.partial_note().unwrap().contains("deeper"));
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].entry.link);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
