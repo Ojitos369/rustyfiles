@@ -2686,6 +2686,27 @@ pub fn main_window_only(b: BackdropPref) -> bool {
 /// Whether Windows gives windows a material (Mica, Mica Alt, Acrylic): from Windows 11 22H2 on (`rf_win::osver`, issue 24). Where it
 /// does not, every window is the "Solid" look and every popup paints itself: see `theme::window_material` and `theme::popup_fill`.
 /// `RUSTYFILES_NO_BACKDROP=1` answers "no" on any Windows, to look at that state on a developer's PC. Read once.
+/// The value (or the absence) of `path` in `from`, put at the same place in `to`.
+fn copy_key(to: &mut toml::Table, from: &toml::Table, path: &[&str]) {
+    let Some((last, parents)) = path.split_last() else { return };
+    let (mut t, mut f) = (to, Some(from));
+    for k in parents {
+        f = f.and_then(|f| f.get(*k)).and_then(|v| v.as_table());
+        match t.get_mut(*k) {
+            Some(toml::Value::Table(n)) => t = n,
+            _ => return,
+        }
+    }
+    match f.and_then(|f| f.get(*last)) {
+        Some(v) => {
+            t.insert(last.to_string(), v.clone());
+        }
+        None => {
+            t.remove(*last);
+        }
+    }
+}
+
 pub fn materials_available() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("RUSTYFILES_NO_BACKDROP").is_none() && rf_win::osver::system_backdrops())
@@ -2882,8 +2903,10 @@ impl Settings {
         };
         // what the file held, as a save would write it: the base of every later save's "what did THIS process change" (settings_merge.rs).
         // Taken before the migration, so a migrated value counts as this process's change and is written.
-        *BASELINE.lock() = toml::Table::try_from(&s).ok();
+        let mut base = toml::Table::try_from(&s).ok();
         s.migrate();
+        s.linux_effective(base.as_mut());
+        *BASELINE.lock() = base;
         s.apply_side_effects();
         s
     }
@@ -2917,8 +2940,9 @@ impl Settings {
             FileRead::Bad => return None,
         };
         // (a caller that drops the table, `load_readonly`, does not pay for building it)
-        let file = if want_file { toml::Table::try_from(&s).unwrap_or_default() } else { toml::Table::new() };
+        let mut file = if want_file { toml::Table::try_from(&s).unwrap_or_default() } else { toml::Table::new() };
         s.migrate();
+        s.linux_effective(want_file.then_some(&mut file));
         Some((s, file))
     }
 
@@ -2935,18 +2959,27 @@ impl Settings {
         if materials_available() || main_window_only(self.backdrop) { self.backdrop } else { BackdropPref::Solid }
     }
 
+    /// What Linux has no switch for, as the value this process works with: the classic Windows menu (it would leave the right click
+    /// without a menu), the File Explorer look and HyperGlass. The file is shared with Windows, so the file keeps what it says: `base`
+    /// (the baseline of the saves) is given the same values, so they never count as this process's change and are never written.
+    fn linux_effective(&mut self, base: Option<&mut toml::Table>) {
+        if cfg!(windows) {
+            return;
+        }
+        self.menu.always_classic = false;
+        self.menu.shift_classic = false;
+        self.windows_file_explorer_theme = false;
+        if self.backdrop == BackdropPref::Glass {
+            self.backdrop = BackdropPref::Solid;
+        }
+        let (Some(base), Ok(mine)) = (base, toml::Table::try_from(&*self)) else { return };
+        for path in [&["menu", "always_classic"][..], &["menu", "shift_classic"], &["windows_file_explorer_theme"], &["backdrop"]] {
+            copy_key(base, &mine, path);
+        }
+    }
+
     /// Brings settings written by older versions up to date.
     fn migrate(&mut self) {
-        // an older or imported file from Windows may switch on what Linux has no switch for: the classic Windows menu (it would
-        // leave the right click without a menu), the File Explorer look and HyperGlass
-        if cfg!(not(windows)) {
-            self.menu.always_classic = false;
-            self.menu.shift_classic = false;
-            self.windows_file_explorer_theme = false;
-            if self.backdrop == BackdropPref::Glass {
-                self.backdrop = BackdropPref::Solid;
-            }
-        }
         // older files: "restore_session = false" means "start with a new tab"
         if !self.restore_session && self.startup == StartupPref::Continue {
             self.startup = StartupPref::NewTab;
@@ -4509,5 +4542,27 @@ mod hidden_recent_tests {
         let whole_ok = <Settings as serde::Deserialize>::deserialize(toml::Value::Table(table.clone())).is_ok();
         eprintln!("top-level keys {}, whole deserialize ok={whole_ok} in {:?}", table.len(), t.elapsed());
         eprintln!("settings lines ~{keys}: whole-file parse {fast:?}, key-by-key parse {slow:?}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_neutral_values_are_never_written_over_a_shared_file() {
+        // a file shared with Windows: classic menu, Explorer look and HyperGlass are on
+        let text = "windows_file_explorer_theme = true\nbackdrop = \"glass\"\n[menu]\nalways_classic = true\nshift_classic = true\n";
+        let file: toml::Table = toml::from_str(text).unwrap();
+        let mut s = crate::settings::Settings::parse_lenient(text).unwrap();
+        let mut base = toml::Table::try_from(&s).unwrap();
+        s.migrate();
+        s.linux_effective(Some(&mut base));
+        assert!(!s.menu.always_classic && !s.windows_file_explorer_theme && s.backdrop == crate::settings::BackdropPref::Solid, "Linux works with the neutral value");
+        // a save of this process (it changed something else) leaves the Windows keys of the file as they are
+        s.theme = crate::settings::ThemePref::Dark;
+        let mine = toml::Table::try_from(&s).unwrap();
+        let merged = match crate::settings_merge::plan(&base, &mine, crate::settings_merge::FileState::Table(file)) {
+            crate::settings_merge::Plan::Write(t) => t,
+            other => panic!("{other:?}"),
+        };
+        let back = crate::settings::Settings::parse_lenient(&toml::to_string(&merged).unwrap()).unwrap();
+        assert!(back.menu.always_classic && back.menu.shift_classic && back.windows_file_explorer_theme && back.backdrop == crate::settings::BackdropPref::Glass);
     }
 }
