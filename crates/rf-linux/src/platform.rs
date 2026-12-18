@@ -1796,12 +1796,14 @@ pub mod fileops {
         let path = &crate::listing::resolve(path);
         let parent = path.parent().ok_or_else(|| anyhow::anyhow!("cannot rename root path: {}", path.display()))?;
         let old_name = path.file_name().ok_or_else(|| anyhow::anyhow!("path has no file name: {}", path.display()))?;
-        // a name that is not UTF-8 is edited in its shown form: its `\xNN` escapes stay the same bytes
+        // A name that is not UTF-8 is edited in its shown form, so its `\xNN` escapes stay the same
+        // bytes. Only then is the new name decoded: renaming a UTF-8 name to `regex\x41.txt` keeps
+        // that text as typed (M1). A decoded name never holds a slash or NUL, nor is `.` or `..`.
         let new_os: std::ffi::OsString = match old_name.to_str() {
             None => crate::listing::unescape(new_name).unwrap_or_else(|| new_name.into()),
             Some(_) => new_name.into(),
         };
-        if std::os::unix::ffi::OsStrExt::as_bytes(new_os.as_os_str()).iter().any(|&b| b == b'/' || b == 0) {
+        if new_os == "." || new_os == ".." || std::os::unix::ffi::OsStrExt::as_bytes(new_os.as_os_str()).iter().any(|&b| b == b'/' || b == 0) {
             anyhow::bail!("invalid file name: {new_name:?}");
         }
         let to = parent.join(&new_os);
@@ -1811,8 +1813,9 @@ pub mod fileops {
         }
         let same_case_insensitive_entry = || -> bool {
             use std::os::unix::fs::MetadataExt;
-            let old_s = old_name.to_string_lossy();
-            if old_s.to_lowercase() != new_name.to_lowercase() {
+            // both in the shown form (L8: the old name was lossy and the new one escaped)
+            let (old_s, new_s) = (crate::listing::display_name(old_name), crate::listing::display_name(&new_os));
+            if old_s.to_lowercase() != new_s.to_lowercase() {
                 return false;
             }
             match (std::fs::symlink_metadata(path), std::fs::symlink_metadata(&to)) {
@@ -2893,9 +2896,12 @@ pub mod listing {
     }
 
     /// The name shown for a file name (audit finding 7). A valid UTF-8 name is itself; in a name
-    /// that is not, every byte that does not decode becomes `\xNN`, so two different names never
-    /// show the same (the lossy conversion made every bad byte U+FFFD) and [`resolve`] can turn the
-    /// shown name back into the real bytes when the file is operated on.
+    /// that is not, every byte that does not decode becomes `\xNN` and a backslash of the name
+    /// becomes `\x5C`, so two names that are not UTF-8 never show the same (the lossy conversion
+    /// made every bad byte U+FFFD; M1: a literal `\x41` in such a name was decoded too) and
+    /// [`resolve`] can turn the shown name back into the real bytes when the file is operated on.
+    /// What is left: a valid UTF-8 name that holds the text `\xFF` shows the same as the name with
+    /// the byte 0xFF there; [`resolve`] then takes the one literally written, when it exists.
     pub fn display_name(name: &std::ffi::OsStr) -> String {
         use std::os::unix::ffi::OsStrExt;
         let mut bytes = name.as_bytes();
@@ -2906,12 +2912,12 @@ pub mod listing {
         loop {
             match std::str::from_utf8(bytes) {
                 Ok(s) => {
-                    out.push_str(s);
+                    out.push_str(&s.replace('\\', "\\x5C"));
                     return out;
                 }
                 Err(e) => {
                     let (good, rest) = bytes.split_at(e.valid_up_to());
-                    out.push_str(std::str::from_utf8(good).unwrap_or_default());
+                    out.push_str(&std::str::from_utf8(good).unwrap_or_default().replace('\\', "\\x5C"));
                     let bad = e.error_len().unwrap_or(rest.len());
                     for b in &rest[..bad] {
                         out.push_str(&format!("\\x{b:02X}"));
@@ -2950,9 +2956,11 @@ pub mod listing {
     /// The real path for a path built from shown names (audit finding 7): each component that does
     /// not exist as written but does once its `\xNN` escapes are decoded is taken decoded. A path
     /// that already holds the real bytes comes back as it is.
-    /// ponytail: a folder holding both a file literally named `a\xFF` and one named `a` + byte 0xFF
-    /// shows both as `a\xFF`, and the literal one wins; escaping every backslash would end that, at
-    /// the cost of showing every name with a backslash differently.
+    /// A decoded component that holds a slash or NUL, or is `.` or `..`, is never taken (M2: a typed
+    /// `\x2E\x2E` must not climb out of the folder).
+    /// ponytail: a folder holding both a file literally named `a\xFF` (valid UTF-8) and one named
+    /// `a` + byte 0xFF shows both as `a\xFF`, and the literal one wins; escaping the backslash of
+    /// every UTF-8 name too would end that, at the cost of showing ordinary names differently.
     pub fn resolve(path: &std::path::Path) -> std::path::PathBuf {
         use std::path::{Component, PathBuf};
         if !path.as_os_str().to_str().is_some_and(|s| s.contains("\\x")) || std::fs::symlink_metadata(path).is_ok() {
@@ -2964,7 +2972,7 @@ pub mod listing {
                 Component::Normal(n) => {
                     let literal = out.join(n);
                     match n.to_str().and_then(unescape) {
-                        Some(raw) if std::fs::symlink_metadata(&literal).is_err() && std::fs::symlink_metadata(out.join(&raw)).is_ok() => {
+                        Some(raw) if plain_component(&raw) && std::fs::symlink_metadata(&literal).is_err() && std::fs::symlink_metadata(out.join(&raw)).is_ok() => {
                             out.push(raw);
                             changed = true;
                         }
@@ -2976,6 +2984,13 @@ pub mod listing {
         }
         // (nothing decoded: the path exactly as it came, so a URL handed to `open` keeps its `//`)
         if changed { out } else { path.to_path_buf() }
+    }
+
+    /// A decoded name that is one name: not empty, `.` or `..`, no slash, no NUL.
+    fn plain_component(raw: &std::ffi::OsStr) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let b = raw.as_bytes();
+        !b.is_empty() && b != b"." && b != b".." && !b.iter().any(|&c| c == b'/' || c == 0)
     }
 
     /// [`resolve`] for each path (H2: the clipboard, a drag and "open with" got the shown names and
@@ -5264,6 +5279,37 @@ mod odd_name_tests {
         assert_eq!(listing::unescape("caf\\xE9.txt").unwrap().as_bytes(), b"caf\xe9.txt");
         assert!(listing::unescape("plain").is_none());
         assert!(listing::unescape("\\x+F").is_none());
+    }
+
+    #[test]
+    fn a_literal_escape_beside_a_bad_byte_stays_distinct_and_reachable() {
+        // M1: `a\x41` (the text) + byte 0xFF was shown `a\x41\xFF`, decoded to `aA` + 0xFF, and was
+        // reachable by no name; now its backslash shows as \x5C
+        let d = scratch("collide");
+        let lit = OsStr::from_bytes(b"a\\x41\xff");
+        let dec = OsStr::from_bytes(b"aA\xff");
+        std::fs::write(d.join(lit), b"lit").unwrap();
+        std::fs::write(d.join(dec), b"dec").unwrap();
+        let (sl, sd) = (listing::display_name(lit), listing::display_name(dec));
+        assert_eq!(sl, "a\\x5Cx41\\xFF");
+        assert_eq!(sd, "aA\\xFF");
+        assert_eq!(std::fs::read(listing::resolve(&d.join(&sl))).unwrap(), b"lit");
+        assert_eq!(std::fs::read(listing::resolve(&d.join(&sd))).unwrap(), b"dec");
+        // the case left: a UTF-8 name with the text `\xFF` and the name with the byte; the literal wins
+        std::fs::write(d.join("b\\xFF"), b"utf8").unwrap();
+        std::fs::write(d.join(OsStr::from_bytes(b"b\xff")), b"byte").unwrap();
+        assert_eq!(std::fs::read(listing::resolve(&d.join("b\\xFF"))).unwrap(), b"utf8");
+        // a decoded component never climbs out nor splits (M2)
+        std::fs::create_dir(d.join("sub")).unwrap();
+        assert_eq!(listing::resolve(&d.join("sub").join("\\x2E\\x2E")), d.join("sub").join("\\x2E\\x2E"));
+        std::fs::create_dir_all(d.join("x/y")).unwrap();
+        assert_eq!(listing::resolve(&d.join("x\\x2Fy")), d.join("x\\x2Fy"));
+        // rename: a UTF-8 name's new name is taken as typed; a decoded `..` is refused
+        std::fs::write(d.join("plain.txt"), b"p").unwrap();
+        assert!(fileops::rename(&d.join("plain.txt"), "regex\\x41.txt").unwrap());
+        assert!(std::fs::symlink_metadata(d.join("regex\\x41.txt")).is_ok());
+        assert!(fileops::rename(&d.join(&sd), "\\x2E\\x2E").is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
