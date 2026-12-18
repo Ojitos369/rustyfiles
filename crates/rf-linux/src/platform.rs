@@ -1771,17 +1771,21 @@ pub mod fileops {
         anyhow::bail!("not implemented on Linux yet")
     }
     fn quiet() -> Tracker { Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))) }
+    /// Paths built from shown names, back to the real bytes (audit finding 7: see `listing::resolve`).
+    fn real(paths: &[PathBuf]) -> Vec<PathBuf> {
+        paths.iter().map(|p| crate::listing::resolve(p)).collect()
+    }
     pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
-        crate::ops::transfer(kind, sources, dest_dir, &quiet())
+        crate::ops::transfer(kind, &real(sources), &crate::listing::resolve(dest_dir), &quiet())
     }
     pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-        crate::ops::transfer(kind, sources, dest_dir, &tracker)
+        crate::ops::transfer(kind, &real(sources), &crate::listing::resolve(dest_dir), &tracker)
     }
     pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
-        crate::ops::delete_tracked(paths, permanent, &quiet())
+        crate::ops::delete_tracked(&real(paths), permanent, &quiet())
     }
     pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-        crate::ops::delete_tracked(paths, permanent, &tracker)
+        crate::ops::delete_tracked(&real(paths), permanent, &tracker)
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
@@ -1789,10 +1793,19 @@ pub mod fileops {
         if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains(['/', '\0']) {
             anyhow::bail!("invalid file name: {new_name:?}");
         }
+        let path = &crate::listing::resolve(path);
         let parent = path.parent().ok_or_else(|| anyhow::anyhow!("cannot rename root path: {}", path.display()))?;
         let old_name = path.file_name().ok_or_else(|| anyhow::anyhow!("path has no file name: {}", path.display()))?;
-        let to = parent.join(new_name);
-        if old_name == std::ffi::OsStr::new(new_name) {
+        // a name that is not UTF-8 is edited in its shown form: its `\xNN` escapes stay the same bytes
+        let new_os: std::ffi::OsString = match old_name.to_str() {
+            None => crate::listing::unescape(new_name).unwrap_or_else(|| new_name.into()),
+            Some(_) => new_name.into(),
+        };
+        if std::os::unix::ffi::OsStrExt::as_bytes(new_os.as_os_str()).iter().any(|&b| b == b'/' || b == 0) {
+            anyhow::bail!("invalid file name: {new_name:?}");
+        }
+        let to = parent.join(&new_os);
+        if old_name == new_os.as_os_str() {
             std::fs::symlink_metadata(path)?;
             return Ok(true);
         }
@@ -2876,7 +2889,102 @@ pub mod listing {
         }
     }
 
-    fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
+    /// The name shown for a file name (audit finding 7). A valid UTF-8 name is itself; in a name
+    /// that is not, every byte that does not decode becomes `\xNN`, so two different names never
+    /// show the same (the lossy conversion made every bad byte U+FFFD) and [`resolve`] can turn the
+    /// shown name back into the real bytes when the file is operated on.
+    pub fn display_name(name: &std::ffi::OsStr) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = name.as_bytes();
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_owned();
+        }
+        let mut out = String::with_capacity(bytes.len() + 8);
+        loop {
+            match std::str::from_utf8(bytes) {
+                Ok(s) => {
+                    out.push_str(s);
+                    return out;
+                }
+                Err(e) => {
+                    let (good, rest) = bytes.split_at(e.valid_up_to());
+                    out.push_str(std::str::from_utf8(good).unwrap_or_default());
+                    let bad = e.error_len().unwrap_or(rest.len());
+                    for b in &rest[..bad] {
+                        out.push_str(&format!("\\x{b:02X}"));
+                    }
+                    bytes = &rest[bad..];
+                }
+            }
+        }
+    }
+
+    /// The `\xNN` escapes of [`display_name`] turned back into bytes; `None` when there is none.
+    pub(crate) fn unescape(s: &str) -> Option<std::ffi::OsString> {
+        use std::os::unix::ffi::OsStringExt;
+        if !s.contains("\\x") {
+            return None;
+        }
+        let b = s.as_bytes();
+        let (mut out, mut i, mut any) = (Vec::with_capacity(b.len()), 0, false);
+        while i < b.len() {
+            let hex = b.get(i + 2..i + 4).filter(|h| h.iter().all(u8::is_ascii_hexdigit)).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+            match hex {
+                Some(v) if b[i] == b'\\' && b[i + 1] == b'x' => {
+                    out.push(v);
+                    i += 4;
+                    any = true;
+                }
+                _ => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        any.then(|| std::ffi::OsString::from_vec(out))
+    }
+
+    /// The real path for a path built from shown names (audit finding 7): each component that does
+    /// not exist as written but does once its `\xNN` escapes are decoded is taken decoded. A path
+    /// that already holds the real bytes comes back as it is.
+    /// ponytail: a folder holding both a file literally named `a\xFF` and one named `a` + byte 0xFF
+    /// shows both as `a\xFF`, and the literal one wins; escaping every backslash would end that, at
+    /// the cost of showing every name with a backslash differently.
+    pub fn resolve(path: &std::path::Path) -> std::path::PathBuf {
+        use std::path::{Component, PathBuf};
+        if !path.as_os_str().to_str().is_some_and(|s| s.contains("\\x")) || std::fs::symlink_metadata(path).is_ok() {
+            return path.to_path_buf();
+        }
+        let mut out = PathBuf::new();
+        for c in path.components() {
+            match c {
+                Component::Normal(n) => {
+                    let literal = out.join(n);
+                    match n.to_str().and_then(unescape) {
+                        Some(raw) if std::fs::symlink_metadata(&literal).is_err() && std::fs::symlink_metadata(out.join(&raw)).is_ok() => out.push(raw),
+                        _ => out = literal,
+                    }
+                }
+                c => out.push(c.as_os_str()),
+            }
+        }
+        out
+    }
+
+    /// An entry for a name whose metadata cannot be read (audit finding 8: such names were dropped
+    /// and the folder looked complete): kind from the directory record, no size, no dates.
+    pub(crate) fn bare_entry(name: &str, ft: Option<std::fs::FileType>, link: bool) -> Entry {
+        let is_dir = ft.is_some_and(|t| t.is_dir());
+        let mut attrs = 0u32;
+        if is_dir { attrs |= rf_core::entry::attrs::DIRECTORY; }
+        if name.starts_with('.') { attrs |= rf_core::entry::attrs::HIDDEN; }
+        if link { attrs |= rf_core::entry::attrs::REPARSE_POINT; }
+        let mut e = Entry::new(name, if is_dir { EntryKind::Dir } else { EntryKind::File }, 0, 0, 0, attrs);
+        e.link = link;
+        e
+    }
+
+    pub(crate) fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
         let is_dir = meta.is_dir();
         let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
         let to_ms = |t: std::io::Result<std::time::SystemTime>| -> i64 {
@@ -2921,19 +3029,35 @@ pub mod listing {
                 }
             }
         }
+        let real = resolve(dir);
+        if real != dir {
+            return list_dir(&real, batch_size, cancel, on_batch);
+        }
         let rd = std::fs::read_dir(dir).map_err(map_err)?;
         let cap = batch_size.max(1).min(4096);
         let mut batch = Vec::with_capacity(cap);
         let mut total = 0usize;
+        let (mut unreadable, mut no_meta) = (0usize, 0usize);
         for item in rd {
             if cancel() {
                 return Err(ListError::Cancelled);
             }
-            let Ok(de) = item else { continue };
-            let name = de.file_name().to_string_lossy().into_owned();
-            let link = de.file_type().map_or(false, |ft| ft.is_symlink());
-            let Ok(meta) = de.metadata().or_else(|_| std::fs::symlink_metadata(de.path())) else { continue };
-            batch.push(entry_from(&name, &meta, link));
+            // (a record the kernel could not give has no name to show: counted and told below)
+            let Ok(de) = item else {
+                unreadable += 1;
+                continue;
+            };
+            let name = display_name(&de.file_name());
+            let ft = de.file_type().ok();
+            let link = ft.is_some_and(|t| t.is_symlink());
+            let entry = match de.metadata().or_else(|_| std::fs::symlink_metadata(de.path())) {
+                Ok(meta) => entry_from(&name, &meta, link),
+                Err(_) => {
+                    no_meta += 1;
+                    bare_entry(&name, ft, link)
+                }
+            };
+            batch.push(entry);
             total += 1;
             if batch.len() >= cap {
                 on_batch(std::mem::replace(&mut batch, Vec::with_capacity(cap)));
@@ -2942,11 +3066,14 @@ pub mod listing {
         if !batch.is_empty() {
             on_batch(batch);
         }
+        if unreadable > 0 || no_meta > 0 {
+            log::warn!("list {}: {unreadable} entries could not be read, {no_meta} shown without size or dates", dir.display());
+        }
         Ok(total)
     }
 
     pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
-        let path = dir.join(name);
+        let path = resolve(&dir.join(name));
         let link = std::fs::symlink_metadata(&path).map_or(false, |m| m.file_type().is_symlink());
         match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) {
             Ok(meta) => Ok(Some(entry_from(name, &meta, link))),
@@ -4394,42 +4521,8 @@ pub mod runfind {
     pub use crate::runcmd::{Found, find, is_program_file, search_dirs};
 }
 
-pub mod search {
-    use std::path::PathBuf;
-    use rf_core::Entry;
-
-    #[derive(Debug, Clone)]
-    pub struct SearchQuery {
-        pub root: PathBuf,
-        pub pattern: String,
-        pub include_hidden: bool,
-        pub max_results: usize,
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct SearchHit {
-        pub path: PathBuf,
-        pub entry: Entry,
-    }
-
-    #[derive(Debug, Clone, Default)]
-    pub struct SearchStats {
-        pub dirs_scanned: usize,
-        pub entries_scanned: usize,
-        pub hits: usize,
-        pub skipped_dirs: usize,
-        pub truncated: bool,
-        pub cancelled: bool,
-    }
-
-    pub fn search(
-        _query: &SearchQuery,
-        _cancel: &dyn Fn() -> bool,
-        _on_batch: &mut dyn FnMut(Vec<SearchHit>),
-    ) -> anyhow::Result<SearchStats> {
-        Ok(SearchStats::default())
-    }
-}
+#[path = "search.rs"]
+pub mod search;
 
 pub mod shell {
     use std::path::{Path, PathBuf};

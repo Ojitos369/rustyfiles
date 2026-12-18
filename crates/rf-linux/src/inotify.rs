@@ -6,6 +6,7 @@
 //! then reported once, as the Windows side does.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,7 +33,6 @@ pub struct Burst {
 }
 
 pub fn watch(dir: &Path, debounce: Duration, on_change: impl Fn(Burst) + Send + 'static) -> anyhow::Result<Watch> {
-    use std::os::unix::ffi::OsStrExt;
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     anyhow::ensure!(fd >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
     let ino = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -102,7 +102,8 @@ fn run(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, on_change: impl Fn(
                     if end == 0 {
                         continue;
                     }
-                    let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
+                    // (shown the way the listing shows it, so a name that is not UTF-8 matches its entry: audit finding 7)
+                    let name = crate::listing::display_name(std::ffi::OsStr::from_bytes(&name_bytes[..end]));
                     // the part file of a copy in progress is not a change to show (its rename at the end is)
                     if name.ends_with(".rf-part") {
                         continue;
