@@ -7,7 +7,8 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,40 +28,211 @@ impl Drop for Watch {
     }
 }
 
+#[derive(Default)]
 pub struct Burst {
     pub names: Vec<String>,
     pub rescan: bool,
 }
 
-pub fn watch(dir: &Path, debounce: Duration, on_change: impl Fn(Burst) + Send + 'static) -> anyhow::Result<Watch> {
+const MASK: u32 = libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_MOVED_FROM
+    | libc::IN_MOVED_TO
+    | libc::IN_CLOSE_WRITE
+    | libc::IN_MODIFY
+    | libc::IN_ATTRIB
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF
+    | libc::IN_ONLYDIR;
+
+fn init() -> anyhow::Result<OwnedFd> {
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     anyhow::ensure!(fd >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
-    let ino = unsafe { OwnedFd::from_raw_fd(fd) };
-    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-    let mask = libc::IN_CREATE
-        | libc::IN_DELETE
-        | libc::IN_MOVED_FROM
-        | libc::IN_MOVED_TO
-        | libc::IN_CLOSE_WRITE
-        | libc::IN_MODIFY
-        | libc::IN_ATTRIB
-        | libc::IN_DELETE_SELF
-        | libc::IN_MOVE_SELF
-        | libc::IN_ONLYDIR;
-    let wd = unsafe { libc::inotify_add_watch(fd, c.as_ptr(), mask) };
-    anyhow::ensure!(wd >= 0, "inotify_add_watch {}: {}", dir.display(), std::io::Error::last_os_error());
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Starts the thread that reads `ino` until the returned value is dropped.
+fn spawn<S: Default + 'static>(
+    ino: OwnedFd,
+    debounce: Duration,
+    take: impl FnMut(&mut S, &libc::inotify_event, &[u8]) + Send + 'static,
+    emit: impl Fn(S) + Send + 'static,
+) -> anyhow::Result<Watch> {
     let ev = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     anyhow::ensure!(ev >= 0, "eventfd: {}", std::io::Error::last_os_error());
     let stop = Arc::new(unsafe { OwnedFd::from_raw_fd(ev) });
     let stop_thread = stop.clone();
-    std::thread::Builder::new().name("rf-inotify".into()).spawn(move || run(ino, stop_thread, debounce, on_change))?;
+    std::thread::Builder::new().name("rf-inotify".into()).spawn(move || run(ino, stop_thread, debounce, take, emit))?;
     Ok(Watch { stop })
 }
 
-fn run(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, on_change: impl Fn(Burst)) {
+pub fn watch(dir: &Path, debounce: Duration, on_change: impl Fn(Burst) + Send + 'static) -> anyhow::Result<Watch> {
+    let ino = init()?;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let wd = unsafe { libc::inotify_add_watch(ino.as_raw_fd(), c.as_ptr(), MASK) };
+    anyhow::ensure!(wd >= 0, "inotify_add_watch {}: {}", dir.display(), std::io::Error::last_os_error());
+    let take = |b: &mut Burst, e: &libc::inotify_event, name: &[u8]| {
+        if e.mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED) != 0 {
+            b.rescan = true;
+            return;
+        }
+        if name.is_empty() {
+            return;
+        }
+        // (shown the way the listing shows it, so a name that is not UTF-8 matches its entry: audit finding 7)
+        let name = crate::listing::display_name(std::ffi::OsStr::from_bytes(name));
+        // the part file of a copy in progress is not a change to show (its rename at the end is)
+        if name.ends_with(".rf-part") {
+            return;
+        }
+        if b.names.len() < MAX_NAMES {
+            if !b.names.contains(&name) {
+                b.names.push(name);
+            }
+        } else {
+            b.rescan = true;
+        }
+    };
+    spawn(ino, debounce, take, on_change)
+}
+
+/// What changed below a watched tree in one burst.
+#[derive(Default)]
+pub struct TreeBurst {
+    /// Full paths (with their real bytes) that were added, removed, renamed from or to, or changed.
+    pub paths: Vec<PathBuf>,
+    /// The paths cannot be told (events lost, too many, part of the tree not watched): look at the whole tree again.
+    pub rescan: bool,
+}
+
+/// More changed paths than this in one burst: looking at the tree again is cheaper (as on Windows).
+const MAX_PATHS: usize = 2048;
+/// Folders one tree watch watches at most; past it the tree is only partly watched and every burst asks for a rescan.
+const MAX_WATCHES: usize = 16_384;
+
+struct Tree {
+    fd: i32,
+    dirs: HashMap<i32, PathBuf>,
+    root_wd: i32,
+    /// Some folder could not be watched (the cap, the kernel's limit, no permission).
+    partial: bool,
+}
+
+impl Tree {
+    /// Watches `dir` and every folder below it (links are not followed); the files met inside go
+    /// into `found` (they may have been made before the watch was in place, so no event tells them).
+    fn add(&mut self, dir: &Path, mut found: Option<&mut Vec<PathBuf>>) {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if self.dirs.len() >= MAX_WATCHES {
+                if !self.partial {
+                    log::warn!("tree watch: more than {MAX_WATCHES} folders below {}; the rest is not watched", dir.display());
+                }
+                self.partial = true;
+                return;
+            }
+            let Ok(c) = std::ffi::CString::new(d.as_os_str().as_bytes()) else { continue };
+            // (the watched folder itself may be a link to a folder; nothing below it is followed)
+            let mask = if d == dir { MASK } else { MASK | libc::IN_DONT_FOLLOW };
+            let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), mask) };
+            if wd < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ENOENT) {
+                    log::warn!("tree watch {}: {e}", d.display());
+                    self.partial = true;
+                }
+                continue;
+            }
+            self.dirs.insert(wd, d.clone());
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for de in rd.flatten() {
+                if de.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(de.path());
+                } else if let Some(f) = found.as_deref_mut() {
+                    f.push(de.path());
+                }
+            }
+        }
+    }
+
+    /// Stops watching `dir` and the folders below it (moved out of the tree, or away inside it).
+    fn remove(&mut self, dir: &Path) {
+        let fd = self.fd;
+        self.dirs.retain(|&wd, p| {
+            let gone = p.starts_with(dir);
+            if gone {
+                unsafe { libc::inotify_rm_watch(fd, wd) };
+            }
+            !gone
+        });
+    }
+}
+
+/// `dir` and every folder below it watched with inotify (audit finding 10: the organizer's rules
+/// "with subfolders" were never told of a change). One watch per folder, up to [`MAX_WATCHES`];
+/// new folders are watched as they come, folders moved away are let go.
+pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeBurst) + Send + 'static) -> anyhow::Result<Watch> {
+    let ino = init()?;
+    let mut t = Tree { fd: ino.as_raw_fd(), dirs: HashMap::new(), root_wd: -1, partial: false };
+    anyhow::ensure!(dir.is_dir(), "not a folder: {}", dir.display());
+    t.add(dir, None);
+    t.root_wd = t.dirs.iter().find(|(_, p)| p.as_path() == dir).map(|(&wd, _)| wd).ok_or_else(|| anyhow::anyhow!("inotify_add_watch {}: cannot watch", dir.display()))?;
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let take = move |b: &mut TreeBurst, e: &libc::inotify_event, name: &[u8]| {
+        if b.paths.is_empty() {
+            seen.clear();
+        }
+        if t.partial {
+            b.rescan = true;
+        }
+        if e.mask & libc::IN_Q_OVERFLOW != 0 {
+            b.rescan = true;
+            return;
+        }
+        if e.mask & libc::IN_IGNORED != 0 {
+            t.dirs.remove(&e.wd);
+            b.rescan |= e.wd == t.root_wd;
+            return;
+        }
+        if e.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+            // a folder below says so in its parent's event too
+            b.rescan |= e.wd == t.root_wd;
+            return;
+        }
+        let Some(parent) = t.dirs.get(&e.wd) else { return };
+        if name.is_empty() || name.ends_with(b".rf-part") {
+            return;
+        }
+        let path = parent.join(std::ffi::OsStr::from_bytes(name));
+        let mut paths = vec![path.clone()];
+        if e.mask & libc::IN_ISDIR != 0 {
+            if e.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
+                t.add(&path, Some(&mut paths));
+            } else if e.mask & (libc::IN_MOVED_FROM | libc::IN_DELETE) != 0 {
+                t.remove(&path);
+            }
+        }
+        for p in paths {
+            if b.rescan || b.paths.len() >= MAX_PATHS {
+                b.rescan = true;
+                break;
+            }
+            if seen.insert(p.clone()) {
+                b.paths.push(p);
+            }
+        }
+    };
+    spawn(ino, debounce, take, move |mut b: TreeBurst| {
+        if b.rescan {
+            b.paths.clear();
+        }
+        on_change(b)
+    })
+}
+
+fn run<S: Default>(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, mut take: impl FnMut(&mut S, &libc::inotify_event, &[u8]), emit: impl Fn(S)) {
     let mut buf = vec![0u8; 64 * 1024];
-    let mut names: Vec<String> = Vec::new();
-    let mut rescan = false;
+    let mut state = S::default();
     let mut first: Option<Instant> = None;
     let mut last = Instant::now();
     let debounce = debounce.max(Duration::from_millis(10));
@@ -94,27 +266,8 @@ fn run(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, on_change: impl Fn(
                     let e: libc::inotify_event = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const libc::inotify_event) };
                     let name_bytes = &buf[off + header..off + header + e.len as usize];
                     off += header + e.len as usize;
-                    if e.mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED) != 0 {
-                        rescan = true;
-                        continue;
-                    }
                     let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
-                    if end == 0 {
-                        continue;
-                    }
-                    // (shown the way the listing shows it, so a name that is not UTF-8 matches its entry: audit finding 7)
-                    let name = crate::listing::display_name(std::ffi::OsStr::from_bytes(&name_bytes[..end]));
-                    // the part file of a copy in progress is not a change to show (its rename at the end is)
-                    if name.ends_with(".rf-part") {
-                        continue;
-                    }
-                    if names.len() < MAX_NAMES {
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    } else {
-                        rescan = true;
-                    }
+                    take(&mut state, &e, &name_bytes[..end]);
                 }
                 last = Instant::now();
                 first.get_or_insert(last);
@@ -122,7 +275,7 @@ fn run(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, on_change: impl Fn(
         }
         if let Some(f) = first {
             if last.elapsed() >= debounce || f.elapsed() >= debounce * 5 {
-                on_change(Burst { names: std::mem::take(&mut names), rescan: std::mem::take(&mut rescan) });
+                emit(std::mem::take(&mut state));
                 first = None;
             }
         }
@@ -225,5 +378,63 @@ mod tests {
 
         drop(w);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Every tree burst until `done` says enough was seen, or 5 s.
+    fn gather_tree(rx: &Receiver<TreeBurst>, done: impl Fn(&[PathBuf]) -> bool) -> (Vec<PathBuf>, bool) {
+        let (mut paths, mut rescan) = (Vec::new(), false);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done(&paths) {
+            let Ok(b) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) else { break };
+            paths.extend(b.paths);
+            rescan |= b.rescan;
+        }
+        (paths, rescan)
+    }
+
+    #[test]
+    fn tree_watch_sees_deep_files_new_folders_and_stops_when_dropped() {
+        let d = scratch("tree");
+        std::fs::create_dir_all(d.join("a/b/c")).unwrap();
+        std::os::unix::fs::symlink(&d, d.join("a/loop")).unwrap(); // not followed: no endless watch
+        let (tx, rx) = channel();
+        let w = watch_tree(&d, Duration::from_millis(50), move |b| {
+            let _ = tx.send(b);
+        })
+        .unwrap();
+
+        // a file deep below
+        let deep = d.join("a/b/c/deep.txt");
+        std::fs::write(&deep, b"x").unwrap();
+        let (paths, rescan) = gather_tree(&rx, |p| p.contains(&deep));
+        assert!(!rescan && paths.contains(&deep), "{paths:?}");
+
+        // a new folder, a file made in it at once (maybe before its watch), then another later
+        let fresh = d.join("new/inner");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("early.txt"), b"x").unwrap();
+        let early = fresh.join("early.txt");
+        let (paths, _) = gather_tree(&rx, |p| p.contains(&early));
+        assert!(paths.contains(&early), "{paths:?}");
+        std::thread::sleep(Duration::from_millis(100));
+        let late = fresh.join("late.txt");
+        std::fs::write(&late, b"x").unwrap();
+        let (paths, _) = gather_tree(&rx, |p| p.contains(&late));
+        assert!(paths.contains(&late), "{paths:?}");
+
+        // a folder moved out of the tree is let go: changes there are not reported
+        let outside = scratch("tree-out");
+        std::fs::rename(d.join("a"), outside.join("a")).unwrap();
+        let _ = gather_tree(&rx, |p| p.iter().any(|x| x.ends_with("a")));
+        std::fs::write(outside.join("a/b/c/after.txt"), b"x").unwrap();
+        let (paths, _) = gather_tree(&rx, |_| false);
+        assert!(!paths.iter().any(|p| p.ends_with("after.txt")), "{paths:?}");
+
+        drop(w);
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(d.join("new/gone.txt"), b"x").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

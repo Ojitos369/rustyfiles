@@ -4985,15 +4985,19 @@ pub mod tree_watch {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    pub struct TreeWatch;
+    /// Keeps the recursive watch alive (crate::inotify::watch_tree); drop to stop.
+    pub struct TreeWatch(#[allow(dead_code)] crate::inotify::Watch);
     #[derive(Debug, Clone, Default)]
     pub struct TreeChanges {
         pub paths: Vec<PathBuf>,
         pub rescan: bool,
     }
 
-    pub fn watch_tree(_dir: &Path, _debounce: Duration, _on_change: impl Fn(TreeChanges) + Send + Sync + 'static) -> anyhow::Result<TreeWatch> {
-        Ok(TreeWatch)
+    /// Audit finding 10: this answered Ok without watching anything, so the organizer's rules with
+    /// subfolders never ran by themselves. Now one inotify watch per folder of the tree.
+    pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeChanges) + Send + Sync + 'static) -> anyhow::Result<TreeWatch> {
+        let dir = crate::listing::resolve(dir);
+        Ok(TreeWatch(crate::inotify::watch_tree(&dir, debounce, move |b| on_change(TreeChanges { paths: b.paths, rescan: b.rescan }))?))
     }
 }
 
