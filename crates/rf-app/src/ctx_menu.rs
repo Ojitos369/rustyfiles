@@ -715,7 +715,11 @@ impl FolderView {
                     std::thread::spawn(move || {
                         if let Err(e) = rf_win::shell::run_as_admin(&p) {
                             log::warn!("run as administrator: {e:#}");
-                            tell_failure(t!("Yönetici olarak çalıştır").to_string(), format!("{}: {e:#}", file_name_of(&p)));
+                            let why = match e.downcast_ref::<rf_win::shell::Refusal>() {
+                                Some(r) => refusal_text(r),
+                                None => format!("{}: {e:#}", file_name_of(&p)),
+                            };
+                            tell_failure(t!("Yönetici olarak çalıştır").to_string(), why);
                         }
                     });
                 };
@@ -2111,6 +2115,19 @@ pub(crate) fn can_run_elevated() -> bool {
     {
         rf_win::shell::admin_available()
     }
+}
+
+/// Why a program is not run as administrator, in the person's language and with how to fix it.
+#[cfg(not(windows))]
+fn refusal_text(r: &rf_win::shell::Refusal) -> String {
+    use rf_win::shell::Refusal as R;
+    let (text, p) = match r {
+        R::SharedTemp(p) => (t!("«{ruta}» está en una carpeta temporal compartida, así que no se ejecuta como administrador. Muévelo a tu carpeta personal."), p),
+        R::OtherOwner(p) => (t!("«{ruta}» pertenece a otro usuario, así que no se ejecuta como administrador."), p),
+        R::FileWritable(p) => (t!("Otros usuarios pueden modificar «{ruta}», así que no se ejecuta como administrador. Quítales el permiso de escritura con: chmod g-w,o-w \"{ruta}\""), p),
+        R::FolderWritable(p) => (t!("Otros usuarios pueden modificar la carpeta «{ruta}», que contiene el programa, así que no se ejecuta como administrador. Quítales el permiso de escritura con: chmod g-w,o-w \"{ruta}\""), p),
+    };
+    text.replace("{ruta}", &p.to_string_lossy())
 }
 
 #[cfg(not(windows))]

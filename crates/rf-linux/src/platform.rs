@@ -4870,8 +4870,12 @@ pub mod shell {
     }
 
     pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
-        let env = std::env::var("TERMINAL").ok();
-        let program = terminal_to_start(&chosen_terminal(), env.as_deref(), &program_installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
+        open_terminal_with(dir, std::env::var("TERMINAL").ok().as_deref())
+    }
+
+    /// [`open_terminal`] with `$TERMINAL` given (the tests give theirs; none of them changes the process's environment).
+    fn open_terminal_with(dir: &Path, env: Option<&str>) -> anyhow::Result<()> {
+        let program = terminal_to_start(&chosen_terminal(), env, &program_installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
         let (exe, _) = resolve_terminal(&program);
         let mut child = std::process::Command::new(&exe)
             .args(terminal_args(&program, dir))
@@ -5463,10 +5467,7 @@ pub mod shell {
             let script = d.join("gnome-terminal");
             std::fs::write(&script, format!("#!/bin/sh\nprintf \"%s|%s\\n\" \"$PWD\" \"$*\" > {}\n", mark.display())).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let old = std::env::var_os("TERMINAL");
-            // SAFETY: this test is the only one that sets TERMINAL, and it puts back what was there before it ends
-            unsafe { std::env::set_var("TERMINAL", &script) };
-            open_terminal(&dir).unwrap();
+            open_terminal_with(&dir, script.to_str()).unwrap();
             let mut text = String::new();
             for _ in 0..200 {
                 if let Ok(t) = std::fs::read_to_string(&mark) {
@@ -5474,12 +5475,6 @@ pub mod shell {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            unsafe {
-                match old {
-                    Some(v) => std::env::set_var("TERMINAL", v),
-                    None => std::env::remove_var("TERMINAL"),
-                }
             }
             let (pwd, args) = text.trim().split_once('|').unwrap();
             assert_eq!(std::fs::canonicalize(pwd).unwrap(), std::fs::canonicalize(&dir).unwrap());

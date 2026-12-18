@@ -1323,7 +1323,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                             .min_w_0()
                             .gap_2()
                             .items_center()
-                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::i18n::t(label))),
+                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::i18n::t(nav::cat_label(label)))),
                     )
                 })
                 .on_click({
@@ -1684,7 +1684,7 @@ fn sub_card(p: &Palette, i: usize, info: &'static nav::SubInfo) -> AnyElement {
             p,
             info.icon,
             title.into(),
-            Some(crate::i18n::t(info.blurb).into()),
+            Some(crate::i18n::t(info.shown_blurb()).into()),
             Some(Icon::new(L::ChevronRight).size(px(14.)).text_color(p.text_secondary).into_any_element()),
         ))
         .into_any_element()

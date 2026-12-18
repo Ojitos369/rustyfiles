@@ -121,6 +121,19 @@ impl SubInfo {
     }
 }
 
+impl SubInfo {
+    /// The card's description as shown: on Linux without the words that only mean something on Windows (Windows' own startup,
+    /// the File Explorer look, the Windows shell). Turkish source text, translated where it is drawn.
+    pub fn shown_blurb(&self) -> &'static str {
+        match self.sub {
+            Sub::GeneralStartup if !cfg!(windows) => "Açılışta ne açılır, oturum açınca başlatma, arka planda çalışma",
+            Sub::AppearanceWindow if !cfg!(windows) => "Animasyonlar, menüler, durum çubuğu",
+            Sub::Integration if !cfg!(windows) => "Varsayılan dosya yöneticisi ve klasör bağlantıları",
+            _ => self.blurb,
+        }
+    }
+}
+
 const fn s(sub: Sub, cat: Cat, icon: L, name: &'static str, blurb: &'static str, ready: bool) -> SubInfo {
     SubInfo { sub, cat, icon, name, blurb, ready }
 }

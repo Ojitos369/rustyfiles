@@ -3460,5 +3460,12 @@ pub const EN: &[(&str, &str)] = &[
     ("Otomatik: $TERMINAL, yoksa kurulu ilk terminal", "Automatic: $TERMINAL, else the first terminal installed"),
     ("Sistem ve kabuk", "System and shell"),
     ("Masaüstü ile bütünleşme", "Desktop integration"),
+    ("Açılışta ne açılır, oturum açınca başlatma, arka planda çalışma", "What opens at start, starting when you sign in, running in the background"),
+    ("Animasyonlar, menüler, durum çubuğu", "Animations, menus, status bar"),
+    ("Varsayılan dosya yöneticisi ve klasör bağlantıları", "Default file manager and folder links"),
+    ("«{ruta}» está en una carpeta temporal compartida, así que no se ejecuta como administrador. Muévelo a tu carpeta personal.", "\"{ruta}\" is in a shared temporary folder, so it is not run as administrator. Move it to your home folder."),
+    ("«{ruta}» pertenece a otro usuario, así que no se ejecuta como administrador.", "\"{ruta}\" belongs to another user, so it is not run as administrator."),
+    ("Otros usuarios pueden modificar «{ruta}», así que no se ejecuta como administrador. Quítales el permiso de escritura con: chmod g-w,o-w \"{ruta}\"", "Other users can change \"{ruta}\", so it is not run as administrator. Remove their write permission with: chmod g-w,o-w \"{ruta}\""),
+    ("Otros usuarios pueden modificar la carpeta «{ruta}», que contiene el programa, así que no se ejecuta como administrador. Quítales el permiso de escritura con: chmod g-w,o-w \"{ruta}\"", "Other users can change the folder \"{ruta}\" that holds the program, so it is not run as administrator. Remove their write permission with: chmod g-w,o-w \"{ruta}\""),
     ("Diğer programların \"Klasörde göster\" komutu ve klasör bağlantıları", "Other programs' \"Show in folder\" command and folder links"),
 ];
