@@ -107,15 +107,22 @@ pub struct TreeBurst {
 
 /// More changed paths than this in one burst: looking at the tree again is cheaper (as on Windows).
 const MAX_PATHS: usize = 2048;
-/// Folders one tree watch watches at most; past it the tree is only partly watched and every burst asks for a rescan.
-const MAX_WATCHES: usize = 16_384;
+/// Folders one tree watch may watch: half of the user's inotify limit
+/// (/proc/sys/fs/inotify/max_user_watches), so other programs and the folder views keep the rest.
+fn max_watches() -> usize {
+    std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok().and_then(|s| s.trim().parse::<usize>().ok()).map_or(4096, |n| (n / 2).max(1))
+}
 
 struct Tree {
     fd: i32,
     dirs: HashMap<i32, PathBuf>,
+    root: PathBuf,
     root_wd: i32,
+    cap: usize,
     /// Some folder could not be watched (the cap, the kernel's limit, no permission).
     partial: bool,
+    /// The cap or the kernel's limit was what stopped it (reported as an error at the start).
+    exhausted: bool,
 }
 
 impl Tree {
@@ -124,11 +131,12 @@ impl Tree {
     fn add(&mut self, dir: &Path, mut found: Option<&mut Vec<PathBuf>>) {
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
-            if self.dirs.len() >= MAX_WATCHES {
-                if !self.partial {
-                    log::warn!("tree watch: more than {MAX_WATCHES} folders below {}; the rest is not watched", dir.display());
+            if self.dirs.len() >= self.cap {
+                if !self.exhausted {
+                    log::warn!("tree watch: more than {} folders below {}; the rest is not watched", self.cap, self.root.display());
                 }
                 self.partial = true;
+                self.exhausted = true;
                 return;
             }
             let Ok(c) = std::ffi::CString::new(d.as_os_str().as_bytes()) else { continue };
@@ -140,6 +148,7 @@ impl Tree {
                 if e.raw_os_error() != Some(libc::ENOENT) {
                     log::warn!("tree watch {}: {e}", d.display());
                     self.partial = true;
+                    self.exhausted |= e.raw_os_error() == Some(libc::ENOSPC);
                 }
                 continue;
             }
@@ -169,65 +178,85 @@ impl Tree {
 }
 
 /// `dir` and every folder below it watched with inotify (audit finding 10: the organizer's rules
-/// "with subfolders" were never told of a change). One watch per folder, up to [`MAX_WATCHES`];
+/// "with subfolders" were never told of a change). One watch per folder, up to half the inotify limit;
 /// new folders are watched as they come, folders moved away are let go.
 pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeBurst) + Send + 'static) -> anyhow::Result<Watch> {
+    watch_tree_capped(dir, debounce, max_watches(), on_change)
+}
+
+fn watch_tree_capped(dir: &Path, debounce: Duration, cap: usize, on_change: impl Fn(TreeBurst) + Send + 'static) -> anyhow::Result<Watch> {
     let ino = init()?;
-    let mut t = Tree { fd: ino.as_raw_fd(), dirs: HashMap::new(), root_wd: -1, partial: false };
+    let mut t = Tree { fd: ino.as_raw_fd(), dirs: HashMap::new(), root: dir.to_path_buf(), root_wd: -1, cap, partial: false, exhausted: false };
     anyhow::ensure!(dir.is_dir(), "not a folder: {}", dir.display());
     t.add(dir, None);
+    // A tree only partly watched would miss changes without saying so: refuse it with a reason the
+    // user can act on (the organizer logs it) instead of answering Ok.
+    anyhow::ensure!(
+        !t.exhausted,
+        "{} has more folders than inotify may watch ({} of fs.inotify.max_user_watches = {}); raise that limit or pick a smaller folder",
+        dir.display(),
+        t.cap,
+        t.cap * 2
+    );
     t.root_wd = t.dirs.iter().find(|(_, p)| p.as_path() == dir).map(|(&wd, _)| wd).ok_or_else(|| anyhow::anyhow!("inotify_add_watch {}: cannot watch", dir.display()))?;
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let take = move |b: &mut TreeBurst, e: &libc::inotify_event, name: &[u8]| {
-        if b.paths.is_empty() {
-            seen.clear();
-        }
-        if t.partial {
-            b.rescan = true;
-        }
-        if e.mask & libc::IN_Q_OVERFLOW != 0 {
-            b.rescan = true;
-            return;
-        }
-        if e.mask & libc::IN_IGNORED != 0 {
-            t.dirs.remove(&e.wd);
-            b.rescan |= e.wd == t.root_wd;
-            return;
-        }
-        if e.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
-            // a folder below says so in its parent's event too
-            b.rescan |= e.wd == t.root_wd;
-            return;
-        }
-        let Some(parent) = t.dirs.get(&e.wd) else { return };
-        if name.is_empty() || name.ends_with(b".rf-part") {
-            return;
-        }
-        let path = parent.join(std::ffi::OsStr::from_bytes(name));
-        let mut paths = vec![path.clone()];
-        if e.mask & libc::IN_ISDIR != 0 {
-            if e.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
-                t.add(&path, Some(&mut paths));
-            } else if e.mask & (libc::IN_MOVED_FROM | libc::IN_DELETE) != 0 {
-                t.remove(&path);
-            }
-        }
-        for p in paths {
-            if b.rescan || b.paths.len() >= MAX_PATHS {
-                b.rescan = true;
-                break;
-            }
-            if seen.insert(p.clone()) {
-                b.paths.push(p);
-            }
-        }
-    };
+    let take = move |b: &mut TreeBurst, e: &libc::inotify_event, name: &[u8]| tree_take(&mut t, &mut seen, b, e, name);
     spawn(ino, debounce, take, move |mut b: TreeBurst| {
         if b.rescan {
             b.paths.clear();
         }
         on_change(b)
     })
+}
+
+/// One event of a tree watch into the burst being gathered (a function of its own so tests can feed it).
+fn tree_take(t: &mut Tree, seen: &mut HashSet<PathBuf>, b: &mut TreeBurst, e: &libc::inotify_event, name: &[u8]) {
+    if b.paths.is_empty() {
+        seen.clear();
+    }
+    if t.partial {
+        b.rescan = true;
+    }
+    if e.mask & libc::IN_Q_OVERFLOW != 0 {
+        // Events were lost, folders made meanwhile among them: walk the tree again so they are
+        // watched from now on (watching a folder twice gives back the same watch), then rescan.
+        b.rescan = true;
+        let root = t.root.clone();
+        t.add(&root, None);
+        return;
+    }
+    if e.mask & libc::IN_IGNORED != 0 {
+        t.dirs.remove(&e.wd);
+        b.rescan |= e.wd == t.root_wd;
+        return;
+    }
+    if e.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+        // a folder below says so in its parent's event too
+        b.rescan |= e.wd == t.root_wd;
+        return;
+    }
+    let Some(parent) = t.dirs.get(&e.wd) else { return };
+    if name.is_empty() || name.ends_with(b".rf-part") {
+        return;
+    }
+    let path = parent.join(std::ffi::OsStr::from_bytes(name));
+    let mut paths = vec![path.clone()];
+    if e.mask & libc::IN_ISDIR != 0 {
+        if e.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
+            t.add(&path, Some(&mut paths));
+        } else if e.mask & (libc::IN_MOVED_FROM | libc::IN_DELETE) != 0 {
+            t.remove(&path);
+        }
+    }
+    for p in paths {
+        if b.rescan || b.paths.len() >= MAX_PATHS {
+            b.rescan = true;
+            break;
+        }
+        if seen.insert(p.clone()) {
+            b.paths.push(p);
+        }
+    }
 }
 
 fn run<S: Default>(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, mut take: impl FnMut(&mut S, &libc::inotify_event, &[u8]), emit: impl Fn(S)) {
@@ -436,5 +465,37 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn tree_watch_overflow_rescans_and_watches_folders_made_meanwhile() {
+        let d = scratch("tree-overflow");
+        let ino = init().unwrap();
+        let mut t = Tree { fd: ino.as_raw_fd(), dirs: HashMap::new(), root: d.clone(), root_wd: -1, cap: 100, partial: false, exhausted: false };
+        t.add(&d, None);
+        assert_eq!(t.dirs.len(), 1);
+        // made while the events were being lost: no IN_CREATE for it ever comes
+        std::fs::create_dir_all(d.join("lost/deeper")).unwrap();
+        let mut e: libc::inotify_event = unsafe { std::mem::zeroed() };
+        e.wd = -1;
+        e.mask = libc::IN_Q_OVERFLOW;
+        let (mut b, mut seen) = (TreeBurst::default(), HashSet::new());
+        tree_take(&mut t, &mut seen, &mut b, &e, b"");
+        assert!(b.rescan);
+        assert!(t.dirs.values().any(|p| p == &d.join("lost/deeper")), "{:?}", t.dirs);
+        assert_eq!(t.dirs.len(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tree_watch_past_the_limit_is_a_clear_error() {
+        let d = scratch("tree-cap");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::create_dir_all(d.join("c")).unwrap();
+        let err = watch_tree_capped(&d, Duration::from_millis(50), 2, |_| {}).err().expect("over the cap");
+        assert!(format!("{err:#}").contains("max_user_watches"), "{err:#}");
+        assert!(watch_tree_capped(&d, Duration::from_millis(50), 4, |_| {}).is_ok());
+        assert!(max_watches() >= 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
