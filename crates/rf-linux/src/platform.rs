@@ -3257,6 +3257,7 @@ pub mod listing {
     /// `a` + byte 0xFF shows both as `a\xFF`, and the literal one wins; escaping the backslash of
     /// every UTF-8 name too would end that, at the cost of showing ordinary names differently.
     pub fn resolve(path: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::ffi::OsStrExt;
         use std::path::{Component, PathBuf};
         if !path.as_os_str().to_str().is_some_and(|s| s.contains("\\x")) || std::fs::symlink_metadata(path).is_ok() {
             return path.to_path_buf();
@@ -3267,7 +3268,9 @@ pub mod listing {
                 Component::Normal(n) => {
                     let literal = out.join(n);
                     match n.to_str().and_then(unescape) {
-                        Some(raw) if plain_component(&raw) && std::fs::symlink_metadata(&literal).is_err() && std::fs::symlink_metadata(out.join(&raw)).is_ok() => {
+                        // (M1: only a decoded name that is NOT UTF-8 can have come from `display_name`; a UTF-8 one
+                        // that is missing as written is simply missing, never another file such as `aA` for `a\x41`)
+                        Some(raw) if std::str::from_utf8(raw.as_bytes()).is_err() && plain_component(&raw) && std::fs::symlink_metadata(&literal).is_err() && std::fs::symlink_metadata(out.join(&raw)).is_ok() => {
                             out.push(raw);
                             changed = true;
                         }
@@ -6256,6 +6259,25 @@ mod odd_name_tests {
         assert!(fileops::rename(&d.join("plain.txt"), "regex\\x41.txt").unwrap());
         assert!(std::fs::symlink_metadata(d.join("regex\\x41.txt")).is_ok());
         assert!(fileops::rename(&d.join(&sd), "\\x2E\\x2E").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_vanished_utf8_name_with_escape_text_never_reaches_another_file() {
+        // M1: the UTF-8 file `a\x41` (the text) was shown, then deleted by another program; acting on
+        // the stale entry decoded it to `aA`, which exists, and deleted, moved or stat'ed that one
+        let d = scratch("vanished");
+        std::fs::write(d.join("aA"), b"keep").unwrap();
+        let stale = d.join("a\\x41");
+        assert_eq!(listing::resolve(&stale), stale);
+        assert!(listing::stat_entry(&d, "a\\x41").map(|e| e.is_none()).unwrap_or(true));
+        let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let _ = fileops::transfer(fileops::Transfer::Copy, &[stale.clone()], &out);
+        assert!(std::fs::symlink_metadata(out.join("aA")).is_err(), "copied the other file");
+        let _ = fileops::transfer(fileops::Transfer::Move, &[stale.clone()], &out);
+        let _ = fileops::delete(&[stale.clone()], true);
+        assert_eq!(std::fs::read(d.join("aA")).unwrap(), b"keep", "the other file is untouched");
         let _ = std::fs::remove_dir_all(&d);
     }
 
