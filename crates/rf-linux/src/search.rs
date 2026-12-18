@@ -288,6 +288,9 @@ fn search_with(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn
     }
     if let Some(note) = st.partial_note() {
         log::warn!("search {}: {note}", q.root.display());
+        if !st.cancelled {
+            crate::notices::push(format!("{}: {note}", q.root.display()));
+        }
     }
     if st.cancelled {
         // a cancelled search delivers nothing more (as on Windows): the view has moved on

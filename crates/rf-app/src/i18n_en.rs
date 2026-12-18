@@ -2171,6 +2171,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Dosya taşınamadı", "The file could not be moved"),
     ("Eski yeri başka bir dosya tutuyor", "Another file is in its old place"),
     ("Dosya düzenleyici", "File organizer"),
+    ("Bazı öğeler okunamadı", "Some items could not be read"),
     ("Dosya türleri", "File types"),
     ("Uygulama sesleri", "App volumes"),
     ("Monitörde aç", "Open on monitor"),

@@ -4081,6 +4081,19 @@ impl FolderView {
                 Msg::Done(r) => {
                     done = true;
                     self.loading = false;
+                    // Linux: a listing or a search that could not read everything says so, once per
+                    // folder and session, in the Status Center (M6: it only went to the log)
+                    #[cfg(not(windows))]
+                    {
+                        static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                        for note in rf_win::notices::take() {
+                            if TOLD.lock().unwrap().contains(&note) {
+                                continue;
+                            }
+                            TOLD.lock().unwrap().push(note.clone());
+                            crate::status_center::start(cx, t!("Bazı öğeler okunamadı").to_string(), move |_| anyhow::bail!("{note}"));
+                        }
+                    }
                     // (grouped by tag: the new listing's folders' Windows tags, issue 655)
                     self.read_windows_tags(cx);
                     // what the kept list showed and the new listing did not find is gone now (not when the listing failed or stopped)

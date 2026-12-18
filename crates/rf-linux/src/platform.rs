@@ -3095,7 +3095,9 @@ pub mod listing {
             on_batch(batch);
         }
         if unreadable > 0 || no_meta > 0 {
-            log::warn!("list {}: {unreadable} entries could not be read, {no_meta} shown without size or dates", dir.display());
+            let note = format!("{}: {unreadable} entries could not be read, {no_meta} shown without size or dates", dir.display());
+            log::warn!("list {note}");
+            crate::notices::push(note);
         }
         Ok(total)
     }
@@ -5010,6 +5012,23 @@ pub mod toast_post {
     }
 }
 
+/// What a listing or a search could not see (M6: it only went to the log), until the interface
+/// shows it. The same text waits once; the interface says each one once per session.
+pub mod notices {
+    use std::sync::Mutex;
+    static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pub fn push(note: String) {
+        let mut q = QUEUE.lock().unwrap();
+        // (bounded: background listings nobody shows must not grow it for ever)
+        if q.len() < 32 && !q.contains(&note) {
+            q.push(note);
+        }
+    }
+    pub fn take() -> Vec<String> {
+        std::mem::take(&mut *QUEUE.lock().unwrap())
+    }
+}
+
 pub mod tree_watch {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -5404,6 +5423,9 @@ mod odd_name_tests {
         let r = listing::list_dir(&locked, 64, &|| false, &mut |b| got.extend(b));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(r.unwrap(), 2);
+        // and the person is told, not only the log (M6)
+        let notes = crate::notices::take();
+        assert!(notes.iter().any(|n| n.contains("rf-odd-nometa") && n.contains("2 shown without size")), "{notes:?}");
         got.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(got[0].name.as_ref(), "one");
         assert_eq!(got[1].name.as_ref(), "sub");
