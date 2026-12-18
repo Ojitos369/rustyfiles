@@ -643,6 +643,7 @@ pub fn last_results() -> Option<Results> {
 }
 
 #[cfg(test)]
+#[cfg(windows)] // rf-win test helpers that rf-linux lacks (audit finding 13)
 mod tests {
     use super::*;
 
@@ -874,6 +875,7 @@ directlook_enabled = false
 }
 
 #[cfg(test)]
+#[cfg(windows)] // Windows-only benchmark (OpenResult.processes)
 mod live_all {
     /// The README's comparison, by hand: every file manager found opening every folder of the speed test, each two ways where it
     /// can be: FROM SCRATCH (no process of it left before the start: every one is ended first) and ALREADY RUNNING (its process

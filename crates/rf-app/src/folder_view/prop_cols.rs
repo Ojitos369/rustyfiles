@@ -1206,6 +1206,7 @@ pub(super) fn plain_local_path(p: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[cfg(windows)] // rf-win test helpers that rf-linux lacks (audit finding 13)
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;

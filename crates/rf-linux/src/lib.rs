@@ -12,6 +12,7 @@ mod gpui_shim;
 mod ops;
 pub mod collate;
 mod devices;
+pub mod gio;
 mod inotify;
 pub mod lockers;
 pub mod open;
@@ -19,6 +20,7 @@ pub mod platform;
 mod stubs;
 mod thumbnails;
 mod uris;
+pub use uris::file_uri_arg;
 
 pub use platform::*;
 pub use stubs::*;
