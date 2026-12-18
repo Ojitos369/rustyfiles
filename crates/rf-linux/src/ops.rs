@@ -405,9 +405,10 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     // away and the move fails with "path not found" (issue 2498).
     let mut kept: Vec<PathBuf> = Vec::with_capacity(sources.len());
     if kind == Transfer::Move {
-        for (i, s) in sources.iter().enumerate() {
-            let nested = sources.iter().enumerate().any(|(j, o)| j != i && o != s && s.starts_with(o));
-            if !nested {
+        // (a set: comparing every source with every other one stalls on a hundred thousand of them, audit finding 11)
+        let all: HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
+        for s in sources {
+            if !s.ancestors().skip(1).any(|a| all.contains(a)) {
                 kept.push(s.clone());
             }
         }
@@ -418,6 +419,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     // what goes where; a copy into its own folder keeps both without asking (Explorer's "- Copy")
     let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
+    // where each conflict's item sits in the plan
+    let mut conflict_at: Vec<usize> = Vec::new();
     for src in &sources {
         let Some(name) = src.file_name() else { continue };
         let dst = dest_dir.join(name);
@@ -433,6 +436,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             anyhow::bail!("cannot put a folder inside itself: {}", src.display());
         }
         if exists(&dst) {
+            conflict_at.push(plan.len());
             let (sm, dm) = (std::fs::symlink_metadata(src).ok(), std::fs::symlink_metadata(&dst).ok());
             conflicts.push(Conflict {
                 src: src.clone(),
@@ -456,14 +460,12 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             },
             None => vec![Resolve::Replace; conflicts.len()],
         };
-        for (c, r) in conflicts.iter().zip(answers) {
-            let Some(i) = plan.iter().position(|(s, d)| *s == c.src && *d == c.dst) else { continue };
+        let mut skip = vec![false; plan.len()];
+        for ((c, r), &i) in conflicts.iter().zip(answers).zip(&conflict_at) {
             match r {
                 // a folder over a folder merges; anything else is replaced once the new item is whole (`place`)
                 Resolve::Replace => {}
-                Resolve::Skip => {
-                    plan.remove(i);
-                }
+                Resolve::Skip => skip[i] = true,
                 Resolve::KeepBoth => {
                     let name = c.dst.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     plan[i].1 = keep_both_name(dest_dir, &name, c.src_dir);
@@ -473,6 +475,11 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 }
             }
         }
+        let mut i = 0;
+        plan.retain(|_| {
+            i += 1;
+            !skip[i - 1]
+        });
     }
 
     // Two sources of one name must not end at one path: the second copy would write over the
@@ -967,8 +974,11 @@ mod tests {
         std::os::unix::fs::symlink(d.join("elsewhere"), d.join("src/dirlink")).unwrap();
         std::fs::create_dir_all(d.join("out/src")).unwrap();
         std::os::unix::fs::symlink(d.join("elsewhere"), d.join("out/src/sub")).unwrap();
-        let _ = transfer(Transfer::Copy, &[d.join("src")], &d.join("out"), &tracker());
+        assert!(transfer(Transfer::Copy, &[d.join("src")], &d.join("out"), &tracker()).unwrap());
         assert!(!d.join("elsewhere/f").exists(), "nothing written outside the destination");
+        // the link in the merge is replaced by the folder (as a file there would be), its target left alone
+        assert!(std::fs::symlink_metadata(d.join("out/src/sub")).unwrap().is_dir());
+        assert_eq!(std::fs::read(d.join("out/src/sub/f")).unwrap(), b"x");
         assert_eq!(std::fs::read(d.join("elsewhere/mine")).unwrap(), b"mine");
         assert!(std::fs::symlink_metadata(d.join("out/src/dirlink")).unwrap().file_type().is_symlink());
         let _ = std::fs::remove_dir_all(&d);
