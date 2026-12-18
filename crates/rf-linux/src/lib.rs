@@ -12,6 +12,7 @@ mod gpui_shim;
 mod ops;
 pub mod collate;
 mod devices;
+pub mod gio;
 mod inotify;
 pub mod lockers;
 pub mod open;

@@ -613,7 +613,7 @@ pub mod ftp {
     pub fn is_remote(p: &Path) -> bool {
         is_ftp(p) || crate::sftp::is_sftp(p)
     }
-    pub fn list(_url: &str) -> anyhow::Result<Vec<rf_core::Entry>> { anyhow::bail!("FTP not enabled yet") }
+    pub fn list(url: &str) -> anyhow::Result<Vec<rf_core::Entry>> { crate::gio::list_uri(url) }
     pub fn download(_url: &str, _dest: &Path) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
     pub fn download_into(_url: &str, _is_dir: bool, _dest_dir: &Path) -> std::io::Result<std::path::PathBuf> {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "FTP not enabled yet"))
@@ -875,7 +875,8 @@ pub mod network {
         assert_eq!(wifi_rate("Connected to x\n\trx bitrate: 150.0 MBit/s\n\ttx bitrate: 135.0 MBit/s MCS 6\n"), Some(135));
         assert_eq!(wifi_rate("Not connected.\n"), None);
     }
-    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { Vec::new() }
+    /// Mounted SFTP/SMB/MTP places (GVfs), as sidebar entries.
+    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { crate::gio::shortcuts() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
 }
@@ -2003,8 +2004,10 @@ pub mod sftp {
 
     pub fn set_password(_target: &str, _password: String) {}
     pub fn trust(_target: &str, _fingerprint: &str) -> std::io::Result<()> { Ok(()) }
-    pub fn list(_url: &str) -> std::io::Result<Vec<rf_core::Entry>> {
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "SFTP is not implemented on Linux yet"))
+    /// Mounts the address through GVfs (`gio mount`; keys and ssh-agent work, a password prompt does not) and lists its folder;
+    /// the entries carry the folder's FUSE paths, so opening one goes on as for any local path.
+    pub fn list(url: &str) -> std::io::Result<Vec<rf_core::Entry>> {
+        crate::gio::list_uri(url).map_err(|e| std::io::Error::other(e.to_string()))
     }
 }
 
