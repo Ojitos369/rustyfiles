@@ -79,6 +79,33 @@ fn changed_while_read(before: &Stamp, after: &Stamp, read: u64) -> bool {
     after.len != before.len || after.mtime != before.mtime || (before.len > 0 && read != before.len)
 }
 
+/// Whether `p` is on a network or FUSE file system (NFS, SMB/CIFS, FUSE, 9p), where one item
+/// mounted twice has two device numbers.
+fn remote_fs(p: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return false };
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a struct of the right type, both living through the call
+    if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
+        return false;
+    }
+    // (f_type's width differs between targets; the magic numbers are 32 bits)
+    matches!(s.f_type as u32, 0x6969 | 0x517b | 0xff53_4d42 | 0xfe53_4d42 | 0x6573_5546 | 0x0102_1997)
+}
+
+/// Whether two items with different device numbers are one item seen through two mounts: on a
+/// network or FUSE file system, the same inode with the same size and times to the nanosecond. A
+/// move would copy it over itself and then remove the only copy (review v3 H4). Pure, for the test.
+fn one_item_twice(a: (u64, Stamp), b: (u64, Stamp), remote: bool) -> bool {
+    remote && a.0 != b.0 && a.1 == b.1
+}
+
+/// [`one_item_twice`] for two items on the disk.
+fn seen_twice(src: &Path, a: &std::fs::Metadata, dst: &Path, b: &std::fs::Metadata) -> bool {
+    let (sa, sb) = ((a.dev(), stamp(a)), (b.dev(), stamp(b)));
+    // (the file systems are asked only when all else matches)
+    one_item_twice(sa, sb, true) && one_item_twice(sa, sb, remote_fs(src) || remote_fs(dst))
+}
+
 /// The copied items of one source, as (source, its copy, the file or link as copied; `None` for a
 /// folder), each folder after what it held.
 type Copied = Vec<(PathBuf, PathBuf, Option<Stamp>)>;
@@ -486,6 +513,10 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
     };
     // the folder this copy goes into, met inside what it copies: not copied into itself (review finding 2)
     if md.is_dir() && run.skip == Some(id_of(&md)) {
+        return true;
+    }
+    if std::fs::symlink_metadata(dst).is_ok_and(|dm| seen_twice(src, &md, dst, &dm)) {
+        run.fail(src, &std::io::Error::other("it looks like the same item as the destination, seen through two mounts: nothing was replaced or removed"));
         return true;
     }
     if let Some(parent) = dst.parent() {
@@ -1696,6 +1727,19 @@ mod tests {
         std::fs::write(d.join("g"), vec![7u8; 3 << 20]).unwrap();
         std::fs::OpenOptions::new().write(true).open(d.join("g")).unwrap().write_all(b"x").unwrap();
         assert!(!same_bytes(&d.join("f"), &d.join("g")).unwrap());
+    }
+
+
+    /// Review v3 H4: one network file seen through two mounts has two device numbers.
+    #[test]
+    fn one_file_through_two_mounts_is_recognised() {
+        let st = Stamp { ino: 42, len: 10, mtime: (5, 1), ctime: (5, 2) };
+        assert!(one_item_twice((1, st), (2, st), true));
+        assert!(!one_item_twice((1, st), (2, st), false), "a local disk: two real files");
+        assert!(!one_item_twice((1, st), (1, st), true), "same device: told apart by (dev, ino) already");
+        let mut other = st;
+        other.ctime = (5, 3);
+        assert!(!one_item_twice((1, st), (2, other), true));
     }
 
 }
