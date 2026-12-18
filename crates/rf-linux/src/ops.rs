@@ -902,6 +902,12 @@ mod tests {
         Tracker::new(Box::new(|_, _, _| {}), Arc::new(Default::default()))
     }
 
+    /// Whether `other` and the scratch folders are on two file systems (TMPDIR can be /dev/shm too).
+    fn two_file_systems(other: &Path) -> bool {
+        let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+        dev(other).is_some() && dev(other) != dev(&std::env::temp_dir())
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rf-linux-ops-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -1133,6 +1139,9 @@ mod tests {
         if !shm.is_dir() {
             return;
         }
+        if !two_file_systems(&shm) {
+            return;
+        }
         let src_dir = shm.join(format!("rf-linux-xdev-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&src_dir);
         std::fs::create_dir_all(src_dir.join("tree/sub")).unwrap();
@@ -1167,8 +1176,14 @@ mod tests {
             Arc::new(Default::default()),
         );
         let r = transfer(Transfer::Move, &[d.join("src")], &d.join("out"), &t);
-        assert_eq!(std::fs::read(&late).unwrap(), b"late", "a file the move never copied is not deleted");
-        assert!(r.unwrap_err().to_string().contains("src"), "the source left behind is said");
+        // whether a listing still open sees an entry made after it began is up to the file system:
+        // the file is either moved with the rest or kept in the source, and never lost
+        if d.join("out/src/late.txt").exists() {
+            assert_eq!(std::fs::read(d.join("out/src/late.txt")).unwrap(), b"late");
+        } else {
+            assert_eq!(std::fs::read(&late).unwrap(), b"late", "a file the move never copied is not deleted");
+            assert!(r.unwrap_err().to_string().contains("src"), "the source left behind is said");
+        }
         assert_eq!(std::fs::read(d.join("out/src/f1")).unwrap(), b"1");
         assert!(!d.join("src/f1").exists(), "what was copied left the source");
         let _ = std::fs::remove_dir_all(&d);
@@ -1176,27 +1191,57 @@ mod tests {
 
     /// Audit finding 2: the temporary file had a fixed name and was opened with truncation, so a
     /// link standing at that name had its target overwritten.
+    /// The name is random now, so the link is planted at the very name the first try picks
+    /// (review finding 13: the test planted it at the old fixed name, which nothing used).
     #[test]
     fn a_link_at_the_temporary_name_is_not_followed() {
         let d = scratch("part-link");
-        std::fs::create_dir(d.join("out")).unwrap();
-        std::fs::write(d.join("a"), b"new").unwrap();
         std::fs::write(d.join("victim"), b"keep").unwrap();
-        std::os::unix::fs::symlink(d.join("victim"), d.join("out/.a.rf-part")).unwrap();
-        assert!(transfer(Transfer::Copy, &[d.join("a")], &d.join("out"), &tracker()).unwrap());
+        let tries = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        let (part, mut f) = Part::new(&d.join("a"), |p| {
+            let mut tries = tries.lock().unwrap();
+            if tries.is_empty() {
+                std::os::unix::fs::symlink(d.join("victim"), p).unwrap();
+            }
+            tries.push(p.to_path_buf());
+            std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(p)
+        })
+        .unwrap();
+        f.write_all(b"new").unwrap();
+        let tries = tries.into_inner().unwrap();
+        assert_eq!(tries.len(), 2, "the name with the link was passed over");
+        assert_eq!(part.path(), tries[1]);
         assert_eq!(std::fs::read(d.join("victim")).unwrap(), b"keep");
-        assert_eq!(std::fs::read(d.join("out/a")).unwrap(), b"new");
+        drop(part);
+        assert!(!tries[1].exists(), "a part not put in place goes away");
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Audit finding 2: a copy that fails half way leaves no temporary file behind.
+    /// Audit finding 2: a copy stopped half way leaves no temporary file behind. (It read
+    /// /proc/self/mem before, which some kernels refuse to open: then no temporary was ever made,
+    /// and the test passed without trying anything, review finding 13.) The speed limit holds the
+    /// copy after its first megabyte; the cancel comes meanwhile.
     #[test]
-    fn a_failed_read_leaves_no_temporary_file() {
+    fn a_copy_stopped_half_way_leaves_no_temporary_file() {
         let d = scratch("part-clean");
-        // a regular file that opens and then fails to read (EIO)
-        let src = PathBuf::from("/proc/self/mem");
-        assert!(transfer(Transfer::Copy, &[src], &d, &tracker()).is_err());
-        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::write(d.join("big"), vec![1u8; 3 << 20]).unwrap();
+        let t = tracker();
+        t.limit.store(1 << 20, Ordering::Relaxed);
+        let cancel = t.cancel.clone();
+        let saw_part = std::thread::scope(|s| {
+            let out = d.join("out");
+            let watcher = s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let parts = std::fs::read_dir(&out).unwrap().flatten().filter(|e| is_work_name(&e.file_name().to_string_lossy())).count();
+                cancel.store(true, Ordering::Relaxed);
+                parts
+            });
+            assert!(!transfer(Transfer::Copy, &[d.join("big")], &d.join("out"), &t).unwrap(), "cancelled");
+            watcher.join().unwrap()
+        });
+        assert_eq!(saw_part, 1, "the copy was under way");
+        let left: Vec<_> = std::fs::read_dir(d.join("out")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1298,6 +1343,9 @@ mod tests {
     fn a_move_across_file_systems_replaces_a_file_with_a_folder() {
         let shm = PathBuf::from("/dev/shm");
         if !shm.is_dir() {
+            return;
+        }
+        if !two_file_systems(&shm) {
             return;
         }
         let src_dir = shm.join(format!("rf-linux-xdev-kind-{}", std::process::id()));
@@ -1419,6 +1467,108 @@ mod tests {
         }
         assert!(transfer(Transfer::Copy, &[src.clone()], &d, &tracker()).unwrap());
         assert_eq!(std::fs::read(d.join("version")).unwrap(), std::fs::read(&src).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review finding 5: a file written to while it is copied (a log) is copied as far as it read,
+    /// and a move keeps it in the source and says so, while the rest of the folder moves on.
+    #[test]
+    fn a_move_keeps_a_file_that_changed_while_it_was_copied() {
+        let d = scratch("growing");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/log"), vec![1u8; 3 << 20]).unwrap();
+        std::fs::write(d.join("src/small"), b"s").unwrap();
+        // into a folder of the same name: a merge, so it copies
+        std::fs::create_dir_all(d.join("out/src")).unwrap();
+        let t = tracker();
+        t.limit.store(2 << 20, Ordering::Relaxed);
+        let log = d.join("src/log");
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"more").unwrap();
+            });
+            transfer(Transfer::Move, &[d.join("src")], &d.join("out"), &t)
+        });
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("changed while it was copied"), "{err}");
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), (3 << 20) + 4, "the source of what changed stays");
+        assert!(d.join("out/src/log").exists());
+        assert!(!d.join("src/small").exists(), "the rest moved");
+        assert_eq!(std::fs::read(d.join("out/src/small")).unwrap(), b"s");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review finding 10: a folder built under a name of its own, holding a read-only folder already
+    /// copied, could not be removed when something else in it failed, and stayed behind.
+    #[test]
+    fn a_failed_folder_with_a_read_only_folder_in_it_leaves_nothing() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = scratch("ro-part");
+        std::fs::create_dir_all(d.join("src/ro")).unwrap();
+        std::fs::write(d.join("src/ro/f"), b"x").unwrap();
+        std::fs::set_permissions(d.join("src/ro"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::write(d.join("src/locked"), b"x").unwrap();
+        std::fs::set_permissions(d.join("src/locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::create_dir(d.join("out")).unwrap();
+        // a file where the folder goes: the folder is built beside it under a name of ours
+        std::fs::write(d.join("out/src"), b"old").unwrap();
+        let mut t = tracker();
+        t.ask = Some(Box::new(|c| Some(vec![Resolve::Replace; c.len()])));
+        assert!(transfer(Transfer::Copy, &[d.join("src")], &d.join("out"), &t).is_err());
+        let left: Vec<_> = std::fs::read_dir(d.join("out")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("src")], "only the old file");
+        assert_eq!(std::fs::read(d.join("out/src")).unwrap(), b"old");
+        std::fs::set_permissions(d.join("src/ro"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review finding 12: "Keep both" keeps a name that is not UTF-8 as it is, and a link to a
+    /// folder is named as the link it is.
+    #[test]
+    fn keep_both_keeps_the_bytes_of_a_name_and_a_link_is_a_link() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = scratch("names");
+        let name = OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(d.join(name), b"x").unwrap();
+        std::fs::create_dir(d.join("folder")).unwrap();
+        std::os::unix::fs::symlink(d.join("folder"), d.join("go.lnk")).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join(name), d.join("go.lnk")], &d, &tracker()).unwrap());
+        assert_eq!(std::fs::read(d.join(OsStr::from_bytes(b"caf\xe9 (2).txt"))).unwrap(), b"x");
+        assert!(std::fs::symlink_metadata(d.join("go (2).lnk")).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review finding 11: a copy no longer syncs each file. Copies 2000 files of 1 KiB with the
+    /// sync of a move and without it, and prints both times. Run alone on a real disk (not tmpfs):
+    /// `cargo test -p rf-linux --lib -- --ignored --nocapture many_small_files` (RF_PERF_DIR picks the folder).
+    #[test]
+    #[ignore = "a measurement that depends on the disk"]
+    fn many_small_files_copy_without_a_sync_each() {
+        let base = std::env::var_os("RF_PERF_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let d = base.join(format!("rf-linux-ops-perf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        for i in 0..2000 {
+            std::fs::write(d.join(format!("src/{i}")), [7u8; 1024]).unwrap();
+        }
+        let mut times = Vec::new();
+        for sync in [true, false] {
+            let dst = d.join(format!("out-{sync}"));
+            let t = tracker();
+            let meter = Meter::default();
+            let mut run = Run::new(&t, &meter);
+            run.sync = sync;
+            let started = std::time::Instant::now();
+            assert!(copy_tree(&d.join("src"), &dst, &mut run));
+            assert!(run.errors.is_empty(), "{:?}", run.errors);
+            times.push(started.elapsed());
+            assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 2000);
+        }
+        println!("2000 x 1 KiB: with a sync per file {:?}, without {:?}", times[0], times[1]);
+        assert!(times[1] < times[0]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
