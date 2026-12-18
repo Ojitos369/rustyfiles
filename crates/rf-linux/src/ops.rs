@@ -549,7 +549,7 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
             true
         }
         // a real folder: merged into
-        Ok(m) if m.is_dir() => copy_dir_into(src, dst, &md, run),
+        Ok(m) if m.is_dir() => copy_dir_into(src, dst, &md, run, false),
         // anything else, a link to a folder too, is never written through (audit finding 3): the folder is built under a
         // name of our own and takes its place only when all of it arrived (audit finding 5)
         Ok(_) => {
@@ -561,12 +561,26 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
                 }
             };
             let before = run.errors.len();
-            if !copy_dir_into(src, part.path(), &md, run) {
+            // all of it is on the disk before the old item goes, in a copy too: a power cut right after
+            // must not leave empty files instead of both (review v3 H3)
+            let sync = std::mem::replace(&mut run.sync, true);
+            let r = copy_dir_into(src, part.path(), &md, run, true);
+            run.sync = sync;
+            if !r {
                 return false;
             }
             if run.errors.len() == before {
+                let mut folders: Vec<PathBuf> = run.dirs.iter().filter(|d| d.starts_with(part.path())).cloned().collect();
+                folders.push(part.path().to_path_buf());
+                if let Some(e) = folders.iter().find_map(|d| sync_dir(d).err()) {
+                    run.fail(dst, &e);
+                    return true;
+                }
                 match place(part.path(), dst, true) {
                     Ok(left) => {
+                        if let Some(parent) = dst.parent() {
+                            let _ = sync_dir(parent);
+                        }
                         // the folders made inside it, and what was copied there, are now under `dst`
                         let inside: Vec<PathBuf> = run.dirs.iter().filter(|d| d.starts_with(part.path())).cloned().collect();
                         for d in inside {
@@ -595,7 +609,7 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
                 run.fail(dst, &e);
                 return true;
             }
-            copy_dir_into(src, dst, &md, run)
+            copy_dir_into(src, dst, &md, run, true)
         }
         Err(e) => {
             run.fail(dst, &e);
@@ -605,17 +619,19 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
 }
 
 /// Copies what the folder `src` holds into the real folder `dst`. Within it, items may replace (a merge).
-fn copy_dir_into(src: &Path, dst: &Path, md: &std::fs::Metadata, run: &mut Run) -> bool {
+/// `made`: `dst` was made by this copy, and takes the source folder's permissions; a folder that
+/// was there keeps its own (review v3 H5).
+fn copy_dir_into(src: &Path, dst: &Path, md: &std::fs::Metadata, run: &mut Run, made: bool) -> bool {
     if run.skip.is_none() {
         run.skip = std::fs::metadata(dst).ok().map(|m| id_of(&m));
     }
     let replace = std::mem::replace(&mut run.replace, true);
-    let r = copy_dir_entries(src, dst, md, run);
+    let r = copy_dir_entries(src, dst, md, run, made);
     run.replace = replace;
     r
 }
 
-fn copy_dir_entries(src: &Path, dst: &Path, md: &std::fs::Metadata, run: &mut Run) -> bool {
+fn copy_dir_entries(src: &Path, dst: &Path, md: &std::fs::Metadata, run: &mut Run, made: bool) -> bool {
     run.step(src);
     let rd = match std::fs::read_dir(src) {
         Ok(rd) => rd,
@@ -637,7 +653,9 @@ fn copy_dir_entries(src: &Path, dst: &Path, md: &std::fs::Metadata, run: &mut Ru
             return false;
         }
     }
-    let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(md.mode() & 0o7777));
+    if made {
+        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(md.mode() & 0o7777));
+    }
     run.copied.push((src.to_path_buf(), dst.to_path_buf(), None));
     true
 }
@@ -1740,6 +1758,36 @@ mod tests {
         let mut other = st;
         other.ctime = (5, 3);
         assert!(!one_item_twice((1, st), (2, other), true));
+    }
+
+
+    /// Review v3 H5: merging into a folder that was there left it with the source folder's permissions.
+    #[test]
+    fn a_merge_keeps_the_permissions_of_the_folder_that_was_there() {
+        let d = scratch("merge-mode");
+        std::fs::create_dir_all(d.join("src/x")).unwrap();
+        std::fs::create_dir_all(d.join("to/x")).unwrap();
+        std::fs::write(d.join("src/x/f"), b"1").unwrap();
+        std::fs::set_permissions(d.join("src/x"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(d.join("to/x"), std::fs::Permissions::from_mode(0o750)).unwrap();
+        let t = tracker();
+        assert!(transfer(Transfer::Copy, &[d.join("src/x")], &d.join("to"), &t).unwrap());
+        assert_eq!(std::fs::read(d.join("to/x/f")).unwrap(), b"1");
+        assert_eq!(std::fs::metadata(d.join("to/x")).unwrap().mode() & 0o7777, 0o750);
+    }
+
+    /// Review v3 H3: a file replaced by a folder in a copy: the new folder is whole and in place.
+    #[test]
+    fn a_copy_replacing_a_file_with_a_folder_puts_all_of_it_there() {
+        let d = scratch("replace-sync");
+        std::fs::create_dir_all(d.join("src/x/in")).unwrap();
+        std::fs::write(d.join("src/x/in/f"), b"data").unwrap();
+        std::fs::create_dir_all(d.join("to")).unwrap();
+        std::fs::write(d.join("to/x"), b"old file").unwrap();
+        let t = tracker();
+        assert!(transfer(Transfer::Copy, &[d.join("src/x")], &d.join("to"), &t).unwrap());
+        assert_eq!(std::fs::read(d.join("to/x/in/f")).unwrap(), b"data");
+        assert!(std::fs::read_dir(d.join("to")).unwrap().all(|e| !is_work_name(&e.unwrap().file_name().to_string_lossy())));
     }
 
 }
