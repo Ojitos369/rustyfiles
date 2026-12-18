@@ -75,6 +75,8 @@ fn spawn<S: Default + 'static>(
 }
 
 pub fn watch(dir: &Path, debounce: Duration, on_change: impl Fn(Burst) + Send + 'static) -> anyhow::Result<Watch> {
+    // a folder whose name is not UTF-8 comes as its shown name (H2: the watch failed with ENOENT)
+    let dir = &crate::listing::resolve(dir);
     let ino = init()?;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
     let wd = unsafe { libc::inotify_add_watch(ino.as_raw_fd(), c.as_ptr(), MASK) };

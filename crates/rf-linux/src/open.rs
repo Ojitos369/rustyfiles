@@ -217,6 +217,8 @@ fn check_not_executable(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result
 /// Opens a file, folder, or URL with the desktop's default application (`xdg-open`, or `gio open` if
 /// `xdg-open` is not on `$PATH`). Never blocks the calling thread.
 pub fn open(path: &Path) -> anyhow::Result<()> {
+    // (a name that is not UTF-8 comes as its shown name: the real bytes are opened, H2)
+    let path = &crate::listing::resolve(path);
     let path_env = std::env::var_os("PATH");
     open_with_env_path(path, path_env.as_deref(), None)
 }
@@ -789,6 +791,7 @@ pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Re
 
 /// Opens `file` using `program` (either a `.desktop` id or an executable name/path).
 pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
+    let file = &crate::listing::resolve(file);
     let program = program.trim();
     if program.is_empty() {
         anyhow::bail!("empty program");
@@ -1259,6 +1262,7 @@ fn handlers_from_entries(
 
 /// Launches the `.desktop` application named `name` (or matching `.desktop` id) with `items`.
 pub fn invoke(ext_or_mime: &str, name: &str, items: &[PathBuf]) -> anyhow::Result<()> {
+    let items = &crate::listing::real_paths(items);
     let dirs = apps::data_dirs();
     let entries = cached_entries(&dirs);
     invoke_in(ext_or_mime, name, items, &dirs, &entries)
@@ -1368,6 +1372,7 @@ fn build_chooser_args(tool: &str, ordered: &[&apps::Entry], set_default: bool) -
 /// When `set_default` is `true` ("Change default application"), explicitly informs the user in the
 /// dialog text and updates the desktop default via `xdg-mime default`.
 fn choose_and_open(path: &Path, set_default: bool) -> anyhow::Result<()> {
+    let path = &crate::listing::resolve(path);
     let path_env = std::env::var_os("PATH");
     choose_and_open_in(path, set_default, &apps::data_dirs(), path_env.as_deref())
 }

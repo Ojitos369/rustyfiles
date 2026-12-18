@@ -53,6 +53,7 @@ pub fn limits() -> image::Limits {
 
 /// The picture, turned the way its EXIF says, as RGBA.
 pub fn open_oriented(path: &Path) -> anyhow::Result<image::RgbaImage> {
+    let path = &crate::listing::resolve(path);
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     decoder.set_limits(limits())?;
@@ -386,7 +387,8 @@ pub(crate) fn split_args(s: &str) -> Vec<String> {
 
 /// The file's own picture at about `size` px (the longest side), or `None` when it has none we can make.
 pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
-    thumbnail_in(&cache_root()?, path, size)
+    // (a name that is not UTF-8 comes as its shown name: H2)
+    thumbnail_in(&cache_root()?, &crate::listing::resolve(path), size)
 }
 
 fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {

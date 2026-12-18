@@ -1860,6 +1860,8 @@ pub mod fileops {
         }
     }
     pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+        // (a folder with a name that is not UTF-8 comes as its shown name: H2)
+        let dir = &crate::listing::resolve(dir);
         // Match rf_win::fileops::unique_name (ext carries its leading '.', e.g. ".png"), while
         // still accepting a bare extension like "txt" from local callers.
         let dot_ext: std::borrow::Cow<'_, str> = if ext.is_empty() || ext.starts_with('.') {
@@ -2082,6 +2084,7 @@ pub mod foldersize {
     /// the running totals about every 100 ms, `cancel` is asked at the same pace; on cancel the
     /// error downcasts to [`Cancelled`].
     pub fn folder_size(dir: &Path, cancel: &dyn Fn() -> bool, on_progress: &mut dyn FnMut(&FolderSize)) -> anyhow::Result<FolderSize> {
+        let dir = &crate::listing::resolve(dir);
         anyhow::ensure!(dir.is_dir(), rf_core::tr::tr("Klasör bulunamadı: {path}").replace("{path}", &dir.display().to_string()));
         let mut since = Instant::now();
         let size = walk(dir, cancel, &mut |s| {
@@ -2955,20 +2958,30 @@ pub mod listing {
         if !path.as_os_str().to_str().is_some_and(|s| s.contains("\\x")) || std::fs::symlink_metadata(path).is_ok() {
             return path.to_path_buf();
         }
-        let mut out = PathBuf::new();
+        let (mut out, mut changed) = (PathBuf::new(), false);
         for c in path.components() {
             match c {
                 Component::Normal(n) => {
                     let literal = out.join(n);
                     match n.to_str().and_then(unescape) {
-                        Some(raw) if std::fs::symlink_metadata(&literal).is_err() && std::fs::symlink_metadata(out.join(&raw)).is_ok() => out.push(raw),
+                        Some(raw) if std::fs::symlink_metadata(&literal).is_err() && std::fs::symlink_metadata(out.join(&raw)).is_ok() => {
+                            out.push(raw);
+                            changed = true;
+                        }
                         _ => out = literal,
                     }
                 }
                 c => out.push(c.as_os_str()),
             }
         }
-        out
+        // (nothing decoded: the path exactly as it came, so a URL handed to `open` keeps its `//`)
+        if changed { out } else { path.to_path_buf() }
+    }
+
+    /// [`resolve`] for each path (H2: the clipboard, a drag and "open with" got the shown names and
+    /// other programs found no such file).
+    pub fn real_paths(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+        paths.iter().map(|p| resolve(p)).collect()
     }
 
     /// An entry for a name whose metadata cannot be read (audit finding 8: such names were dropped
@@ -4577,6 +4590,7 @@ pub mod shell {
     }
 
     pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
+        let dir = &crate::listing::resolve(dir);
         let wanted = std::env::var("TERMINAL").ok();
         let installed = |p: &str| if p.contains('/') { Path::new(p).is_file() } else { crate::on_path(p) };
         let program = terminal_program(wanted.as_deref(), &installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
@@ -5058,6 +5072,7 @@ pub mod watch {
     pub fn watch_dir_tree(dir: &Path, debounce: Duration, on_change: impl Fn() + Send + Sync + 'static) -> anyhow::Result<DirWatch> {
         watch_dir(dir, debounce, on_change)
     }
+    // (crate::inotify::watch turns a shown name back into the real one: H2)
     pub fn watch_dir_changes(dir: &Path, debounce: Duration, on_change: impl Fn(Changes) + Send + Sync + 'static) -> anyhow::Result<DirWatch> {
         Ok(DirWatch(crate::inotify::watch(dir, debounce, move |b| on_change(Changes { names: b.names, rescan: b.rescan }))?))
     }
@@ -5220,7 +5235,9 @@ mod rename_tests {
 /// Names that are not UTF-8 and listings with unreadable entries (audit findings 7 and 8).
 #[cfg(test)]
 mod odd_name_tests {
-    use super::{fileops, listing};
+    use super::fileops::{new_folder, new_text_file, unique_name};
+    use super::foldersize::folder_size;
+    use super::{fileops, listing, tree_watch};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -5287,6 +5304,40 @@ mod odd_name_tests {
         assert!(std::fs::symlink_metadata(d.join(ff)).is_err());
         assert!(std::fs::symlink_metadata(d.join(latin2)).is_ok());
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_path_taking_call_finds_a_folder_by_its_shown_name() {
+        // H2: these got the shown `\xNN` name and failed (ENOENT) or handed it to other programs
+        let d = scratch("real-paths");
+        let real = d.join(OsStr::from_bytes(b"dir\xff"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("a.txt"), b"abc").unwrap();
+        let shown = d.join("dir\\xFF");
+        assert!(std::fs::symlink_metadata(&shown).is_err(), "the shown name itself is not on disk");
+
+        // watching
+        let _w = crate::inotify::watch(&shown, std::time::Duration::from_millis(50), |_| {}).expect("watch by shown name");
+        let _t = tree_watch::watch_tree(&shown, std::time::Duration::from_millis(50), |_| {}).expect("tree watch by shown name");
+        // new folder, new file, a free name: made inside the real folder
+        let nf = new_folder(&shown, "n").unwrap();
+        assert_eq!(nf.parent().unwrap(), real.as_path());
+        let nt = new_text_file(&shown, "t.txt").unwrap();
+        assert!(std::fs::symlink_metadata(real.join("t.txt")).is_ok(), "{nt:?}");
+        assert_eq!(unique_name(&shown, "a", "txt"), real.join("a (2).txt"));
+        // size of the folder
+        let size = folder_size(&shown, &|| false, &mut |_| {}).expect("folder size by shown name");
+        assert!(size.bytes >= 3, "{size:?}");
+        // a thumbnail decodes the real file
+        image::RgbaImage::new(2, 2).save(real.join("p.png")).unwrap();
+        assert!(crate::thumbnails::open_oriented(&shown.join("p.png")).is_ok());
+        // clipboard, drag and "open with" get the real bytes, percent-encoded in the URI
+        let rp = listing::real_paths(&[shown.join("a.txt")]);
+        assert_eq!(rp, vec![real.join("a.txt")]);
+        assert!(crate::uris::uri(&rp[0]).ends_with("/dir%FF/a.txt"), "{}", crate::uris::uri(&rp[0]));
+        // a URL is not a path: it comes back unchanged
+        assert_eq!(listing::resolve(Path::new("https://x/a\\x41")), PathBuf::from("https://x/a\\x41"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

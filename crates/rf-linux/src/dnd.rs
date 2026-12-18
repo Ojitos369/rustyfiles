@@ -223,14 +223,15 @@ pub fn drag_out(_owner: isize, _ui_thread: u32, paths: &[PathBuf]) -> anyhow::Re
     if paths.is_empty() {
         return Ok(DropEffect(DROPEFFECT_NONE));
     }
-    run_xdnd_drag(DragPayload::Ready(paths.to_vec()), false)
+    // the real bytes go into the URIs, not the shown `\xNN` names (H2)
+    run_xdnd_drag(DragPayload::Ready(crate::listing::real_paths(paths)), false)
 }
 
 pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, paths: &[PathBuf]) -> anyhow::Result<DropEffect> {
     if paths.is_empty() {
         return Ok(DropEffect(DROPEFFECT_NONE));
     }
-    run_xdnd_drag(DragPayload::Ready(paths.to_vec()), true)
+    run_xdnd_drag(DragPayload::Ready(crate::listing::real_paths(paths)), true)
 }
 
 pub fn is_invalid_drop(sources: &[PathBuf], dest: &Path) -> bool {
