@@ -1533,6 +1533,9 @@ pub mod fileinfo {
     pub const NOT_INDEXED: u32 = 0x2000;
     pub const COMPRESSED: u32 = 0x800;
     pub const ENCRYPTED: u32 = 0x4000;
+    /// A file with an execute bit (`chmod +x`): the one attribute of Linux's own that Properties offers beside read-only. A bit
+    /// no Windows attribute uses.
+    pub const EXECUTABLE: u32 = 0x8000_0000;
 
     #[derive(Debug, Clone, Default)]
     pub struct Info {
@@ -1561,6 +1564,9 @@ pub mod fileinfo {
         }
         if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
             attrs |= HIDDEN;
+        }
+        if meta.is_file() && (meta.mode() & 0o111) != 0 {
+            attrs |= EXECUTABLE;
         }
         attrs
     }
@@ -1596,7 +1602,14 @@ pub mod fileinfo {
             None => Ok(()),
         }
     }
+    /// Read-only (the write bits) and executable (the execute bits, where the file can be read) are what a Unix file has; the
+    /// other Windows attributes (hidden, system, archive, indexing) are not there to set, and asking for one is an error and
+    /// not a success that changed nothing (hallazgo 16).
     pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> {
+        const NOT_HERE: u32 = HIDDEN | ARCHIVE | NOT_INDEXED | COMPRESSED | ENCRYPTED | 0x4;
+        if (set | clear) & NOT_HERE != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "this attribute does not exist on Linux"));
+        }
         let want_ro = if set & READONLY != 0 {
             Some(true)
         } else if clear & READONLY != 0 {
@@ -1604,13 +1617,36 @@ pub mod fileinfo {
         } else {
             None
         };
-        let Some(ro) = want_ro else { return Ok(()) };
+        let want_x = if set & EXECUTABLE != 0 {
+            Some(true)
+        } else if clear & EXECUTABLE != 0 {
+            Some(false)
+        } else {
+            None
+        };
+        if want_ro.is_none() && want_x.is_none() {
+            return Ok(());
+        }
         let meta = std::fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
             return Ok(());
         }
         let mode = meta.mode() & 0o7777;
-        let next = if ro { mode & !0o222 } else { mode | 0o200 };
+        let mut next = mode;
+        match want_ro {
+            Some(true) => next &= !0o222,
+            Some(false) => next |= 0o200,
+            None => {}
+        }
+        // (a folder needs its execute bits to be entered: they are not the file's switch)
+        if !meta.is_dir() {
+            match want_x {
+                // `chmod +x`: an execute bit wherever there is a read bit
+                Some(true) => next |= (next & 0o444) >> 2,
+                Some(false) => next &= !0o111,
+                None => {}
+            }
+        }
         if next != mode {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(next))?;
         }
@@ -1646,8 +1682,12 @@ pub mod fileinfo {
         }
         Ok(count)
     }
-    pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
-    pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
+    pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "compression is not offered on Linux"))
+    }
+    pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "encryption is not offered on Linux"))
+    }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
     pub fn share_of(_dir: &Path) -> Option<String> { None }
     /// Windows keeps a file's access time when it is read; Linux has nothing to put back, so this only runs `read`.
@@ -1671,6 +1711,35 @@ pub mod fileinfo {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn the_execute_bit_is_set_and_cleared_and_what_does_not_exist_is_refused() {
+            let base = std::env::temp_dir().join(format!("rf-linux-exec-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let f = base.join("run.sh");
+            std::fs::write(&f, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert_eq!(info(&f).unwrap().attrs & EXECUTABLE, 0);
+            set_attrs(&f, EXECUTABLE, 0).unwrap();
+            // `chmod +x`: only where there is a read bit
+            assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o777, 0o750);
+            assert_ne!(info(&f).unwrap().attrs & EXECUTABLE, 0);
+            set_attrs(&f, 0, EXECUTABLE).unwrap();
+            assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o777, 0o640);
+            // a folder keeps the execute bits it is entered with
+            set_attrs(&base, 0, EXECUTABLE).unwrap();
+            assert_ne!(std::fs::metadata(&base).unwrap().mode() & 0o100, 0);
+            // hidden, system, archive, indexing, compression and encryption are not there: an error, not a success that did nothing
+            for bit in [HIDDEN, ARCHIVE, NOT_INDEXED, COMPRESSED, ENCRYPTED, 0x4] {
+                assert!(set_attrs(&f, bit, 0).is_err());
+                assert!(set_attrs(&f, 0, bit).is_err());
+            }
+            assert!(set_compressed(&f, true).is_err());
+            assert!(set_encrypted(&f, true).is_err());
+            assert!(set_attrs(&base.join("gone"), EXECUTABLE, 0).is_err());
+            let _ = std::fs::remove_dir_all(&base);
+        }
 
         #[test]
         fn set_attrs_tree_does_not_follow_symlinked_dirs() {
@@ -5124,7 +5193,9 @@ pub mod volume {
         let drive_type = match &v { Some(v) if v.network => "Network", Some(v) if v.removable => "Removable", _ => "Fixed" };
         Ok(VolumeInfo { root: root.to_path_buf(), label: v.as_ref().map(|v| v.label.clone()).unwrap_or_default(), filesystem: v.map(|v| v.fs).unwrap_or_default(), serial, total, free, drive_type: drive_type.into() })
     }
-    pub fn set_label(_root: &Path, _label: &str) -> std::io::Result<()> { Ok(()) }
+    pub fn set_label(_root: &Path, _label: &str) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "a volume's label cannot be changed from here on Linux"))
+    }
     pub fn bitlocker_state(_letter: char) -> Option<u32> { None }
     pub fn bitlocker_locked(_letter: char) -> bool { false }
     pub fn bitlocker_unlock_prompt(_letter: char) -> std::io::Result<()> { Ok(()) }

@@ -3452,5 +3452,10 @@ pub const EN: &[(&str, &str)] = &[
     ("USB sürücüsünü zorla durdur / yeniden bağla", "Force-stop the USB drive / reconnect it"),
     ("Kısayol ilk çıkarılabilir USB sürücüsünü zorla durdurur; durdurulmuş bir sürücü varsa onu yeniden bağlar. Zorla durdurma yönetici yardımcısını ister", "The shortcut force-stops the first removable USB drive; if a drive is stopped it reconnects it instead. Force-stopping needs the administrator helper"),
     ("Kısayol seçin", "Choose a shortcut"),
+    ("Çalıştırılabilir (program olarak çalıştırmaya izin ver)", "Executable (allow running it as a program)"),
+    ("Başka bir programın ya da komut satırının açtığı klasörler: açık pencerede yeni bir sekmede ya da kendi penceresinde açılır.", "Folders opened by another program or the command line: in a new tab of the open window or in a window of their own."),
+    ("Oturum açıldığında rustyfiles'ı aç", "Open rustyfiles when you sign in"),
+    ("Klasörler (ve dosya yöneticisi isteyen programlar) rustyfiles ile açılır. Yalnızca bu kullanıcı için (xdg-mime); istediğiniz an geri alınır.", "Folders (and programs that ask for a file manager) open in rustyfiles. For this user only (xdg-mime); undone whenever you want."),
+    ("Otomatik: sistemin varsayılan metin düzenleyicisi", "Automatic: the system's default text editor"),
+    ("Otomatik: $TERMINAL, yoksa kurulu ilk terminal", "Automatic: $TERMINAL, else the first terminal installed"),
 ];
-

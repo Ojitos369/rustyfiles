@@ -638,7 +638,7 @@ pub mod folder_custom {
     pub fn folder_icon(_dir: &Path) -> Option<(String, i32)> { None }
     pub fn folder_icon_info(_dir: &Path) -> Option<FolderIcon> { None }
     pub fn pick_icon(_owner: isize, _file: &str, _index: i32) -> Option<(String, i32)> { None }
-    pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { Ok(()) }
+    pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { anyhow::bail!("a folder's icon cannot be changed on Linux") }
 }
 
 pub mod ftp {
@@ -1089,7 +1089,7 @@ pub mod props {
     }
     pub fn media_props(_path: &Path) -> Vec<(&'static str, String)> { Vec::new() }
     pub fn editable(_path: &Path) -> Option<Editable> { None }
-    pub fn set_editable(_path: &Path, _old: &Editable, _new: &Editable) -> anyhow::Result<()> { Ok(()) }
+    pub fn set_editable(_path: &Path, _old: &Editable, _new: &Editable) -> anyhow::Result<()> { anyhow::bail!("file details cannot be changed on Linux") }
 }
 
 pub mod recycle_settings {

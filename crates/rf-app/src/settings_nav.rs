@@ -187,7 +187,17 @@ pub fn cat_of(sub: Sub) -> Cat {
 
 /// A category's sub-pages that are ready, in order.
 pub fn subs(cat: Cat) -> Vec<&'static SubInfo> {
-    SUBS.iter().filter(|i| i.cat == cat && i.ready).collect()
+    SUBS.iter().filter(|i| i.cat == cat && i.ready && !hidden_here(i.sub)).collect()
+}
+
+/// A sub-page that is about something Windows only has (hallazgo 21): the Dock and its islands, rustyfiles' desktop, the
+/// administrator helper and DirectLook (the Explorer and desktop previewer). Not listed, not searched, on Linux.
+pub fn hidden_here(sub: Sub) -> bool {
+    !cfg!(windows)
+        && matches!(
+            sub,
+            Sub::DockGeneral | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::Desktop | Sub::Admin | Sub::LookWindow | Sub::LookContent | Sub::LookTypes
+        )
 }
 
 /// Where Settings stands: a category, and in it a sub-page or (`None`) the category's list of cards.
@@ -347,7 +357,7 @@ mod tests {
         }
         // every category has at least one sub-page that is ready (else it would be an empty entry in the list)
         for (cat, _, _) in CATS {
-            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu), "{cat:?} has nothing ready");
+            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu) || SUBS.iter().all(|i| i.cat != cat || hidden_here(i.sub)), "{cat:?} has nothing ready");
         }
     }
 

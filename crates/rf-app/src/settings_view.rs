@@ -1314,8 +1314,12 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 let mut cards: Vec<AnyElement> = nav::subs(at.cat).into_iter().enumerate().map(|(i, info)| sub_card(p, i, info)).collect();
                 // "How rustyfiles runs" stands above General's sub-pages: the choice people ask about most (`run_mode`)
                 if at.cat == nav::Cat::General {
-                    cards.insert(0, run_mode_card(p, &s));
-                    cards.insert(1, launch_window_card(p, &s));
+                    // (the run modes are about Explorer, the Dock and the Windows shell: on Linux only the launch card)
+                    let at = if cfg!(windows) { 1 } else { 0 };
+                    if cfg!(windows) {
+                        cards.insert(0, run_mode_card(p, &s));
+                    }
+                    cards.insert(at, launch_window_card(p, &s));
                 }
                 (cat_name.to_string(), cards)
             }
@@ -1336,7 +1340,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
             }
         }
     } else {
-        let found = matching(collect(p, &s, cx), &query);
+        let found = matching(collect(p, &s, cx).into_iter().filter(|f| !nav::hidden_here(f.sub)).collect(), &query);
         let mut rows: Vec<AnyElement> = Vec::new();
         if found.is_empty() {
             rows.push(div().py_4().text_sm().text_color(p.text_secondary).child(t!("Eşleşen ayar yok")).into_any_element());
@@ -1837,7 +1841,11 @@ fn launch_window_card(p: &Palette, s: &Settings) -> AnyElement {
         p,
         L::AppWindow,
         t!("Başka yerden açılan klasörler"),
-        Some(t!("Win+E, masaüstü, Explorer'ın yerine açılan klasörler ve diğer programlar: açık pencerede yeni bir sekmede ya da kendi penceresinde açılır.")),
+        Some(if cfg!(windows) {
+            t!("Win+E, masaüstü, Explorer'ın yerine açılan klasörler ve diğer programlar: açık pencerede yeni bir sekmede ya da kendi penceresinde açılır.")
+        } else {
+            t!("Başka bir programın ya da komut satırının açtığı klasörler: açık pencerede yeni bir sekmede ya da kendi penceresinde açılır.")
+        }),
         dropdown(
             "launch-newwin",
             p,
@@ -5471,11 +5479,12 @@ fn text_editor_card(p: &Palette, s: &Settings, code_editors: &[rf_win::editors::
         }
         out
     });
-    let mut choices: Vec<(String, String)> = vec![("Notepad".to_string(), "notepad.exe".to_string())];
+    // (Notepad is Windows'; on Linux the editors found for "Open in editor" are the choices, and "Automatic" is the system's own)
+    let mut choices: Vec<(String, String)> = if cfg!(windows) { vec![("Notepad".to_string(), "notepad.exe".to_string())] } else { Vec::new() };
     choices.extend(found.iter().map(|(n, e)| (n.to_string(), e.clone())));
     choices.extend(code_editors.iter().map(|e| (e.name.to_string(), e.exe.display().to_string())));
     let label = if s.text_editor_path.is_empty() {
-        t!("Otomatik: Not Defteri").to_string()
+        if cfg!(windows) { t!("Otomatik: Not Defteri").to_string() } else { t!("Otomatik: sistemin varsayılan metin düzenleyicisi").to_string() }
     } else {
         choices.iter().find(|(_, e)| e.eq_ignore_ascii_case(&s.text_editor_path)).map_or_else(|| s.text_editor_path.clone(), |(n, _)| n.clone())
     };
@@ -5504,6 +5513,58 @@ fn text_editor_card(p: &Palette, s: &Settings, code_editors: &[rf_win::editors::
 /// "Open in Terminal" starts this program (issue 224): the usual ones as buttons, any other one through "Browse". Windows Terminal's
 /// button opens a menu of its profiles, each with its own picture as Windows Terminal's new-tab menu shows it, and "Default profile".
 fn terminal_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
+    #[cfg(not(windows))]
+    {
+        let _ = cx;
+        return linux_terminal_card(p, s);
+    }
+    #[cfg(windows)]
+    windows_terminal_card(p, s, cx)
+}
+
+/// Linux's terminal choice (hallazgo 19): the terminals found in `$PATH`, "Automatic" (`$TERMINAL`, then the first one found) and
+/// "Browse" for any other program. What is chosen is what "Open in Terminal" starts (`rf_win::shell::open_terminal`).
+#[cfg(not(windows))]
+fn linux_terminal_card(p: &Palette, s: &Settings) -> AnyElement {
+    let installed = rf_win::shell::installed_terminals();
+    let label = if s.terminal_path.trim().is_empty() {
+        t!("Otomatik: $TERMINAL, yoksa kurulu ilk terminal").to_string()
+    } else {
+        s.terminal_path.clone()
+    };
+    let choices = installed.into_iter().enumerate().map(|(i, name)| {
+        let pick = name.clone();
+        button(("terminal-pick", i), p, name, move |_, cx| {
+            let pick = pick.clone();
+            settings::update(cx, move |s| {
+                s.terminal_path = pick;
+                s.terminal_profile.clear();
+            })
+        })
+    });
+    card(
+        p,
+        L::SquareTerminal,
+        t!("Terminal"),
+        Some(&label),
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .justify_end()
+            .children(choices)
+            .child(button("terminal-browse", p, t!("Gözat"), |window, cx| pick_into(window, cx, t!("Terminal seç"), PickTarget::Terminal)))
+            .child(button("terminal-reset", p, t!("Otomatik"), |_, cx| {
+                settings::update(cx, |s| {
+                    s.terminal_path.clear();
+                    s.terminal_profile.clear();
+                })
+            }))
+            .into_any_element(),
+    )
+}
+
+#[cfg(windows)]
+fn windows_terminal_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     const KNOWN: &[(&str, &str)] = &[("pwsh.exe", "PowerShell 7"), ("powershell.exe", "Windows PowerShell"), ("cmd.exe", "cmd")];
     let wt = rf_win::shell::is_windows_terminal(&s.terminal_path);
     let inalterm = rf_win::shell::is_inalterm(&s.terminal_path);
@@ -6004,7 +6065,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // while rustyfiles is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
     note_as(Sub::FilesArchives);
-    let archives = dfm_on.then(|| {
+    let archives = (cfg!(windows) && dfm_on).then(|| {
         card(
             p,
             L::FileArchive,
@@ -6032,19 +6093,25 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ]);
     out.push(reset_all_card(p));
     part_at(out.len(), Sub::GeneralStartup);
-    out.extend(vec![
+    if cfg!(windows) {
         // (also at the top of General's own page, above its sub-pages; here the search finds it)
-        run_mode_card(p, s),
+        out.push(run_mode_card(p, s));
+    }
+    out.extend(vec![
         launch_window_card(p, s),
         card(
             p,
             L::Power,
-            t!("Windows başladığında rustyfiles'ı aç"),
+            if cfg!(windows) { t!("Windows başladığında rustyfiles'ı aç") } else { t!("Oturum açıldığında rustyfiles'ı aç") },
             None,
-            switch("start-win", p, start_on, move |window, _| {
+            switch("start-win", p, start_on, move |window, cx| {
                 if let Ok(exe) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) {
                     if let Err(e) = rf_win::dialogs::set_start_with_windows(&exe, !start_on) {
                         log::warn!("start with Windows: {e}");
+                        // (the file in ~/.config/autostart could not be written: said, not only logged)
+                        if !cfg!(windows) {
+                            crate::prompt::notice(t!("Oturum açıldığında rustyfiles'ı aç"), format!("{e}"), window, cx);
+                        }
                     }
                 }
                 window.refresh();
@@ -6207,7 +6274,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::AppWindow,
             t!("Varsayılan dosya yöneticisi olarak ayarla"),
-            Some(t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi (aramadan ya da kısayolundan açılsa da) rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")),
+            Some(if cfg!(windows) { t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi (aramadan ya da kısayolundan açılsa da) rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.") } else { t!("Klasörler (ve dosya yöneticisi isteyen programlar) rustyfiles ile açılır. Yalnızca bu kullanıcı için (xdg-mime); istediğiniz an geri alınır.") }),
             switch("dfm", p, dfm_on, move |window, _| {
                 let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
                 std::thread::spawn(move || {
@@ -6221,19 +6288,21 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 window.refresh();
             }),
         ),
-        card(
-            p,
-            L::ExternalLink,
-            t!("Explorer'da açılan klasör pencereleri"),
-            Some(t!("Diskteki bir klasörü gösteren yeni bir Explorer penceresi, onu kim açmış olursa olsun (bir program ya da siz) kapanır ve aynı yer rustyfiles'ta açılır. Bu Bilgisayar ve Denetim Masası gibi disk dışı yerler Explorer'da kalır. rustyfiles çalışırken geçerlidir.")),
-            sw("catch-explorer", p, s.catch_explorer_windows, |s, v| s.catch_explorer_windows = v),
-        ),
     ]);
+    if cfg!(windows) {
+        out.push(card(
+                p,
+                L::ExternalLink,
+                t!("Explorer'da açılan klasör pencereleri"),
+                Some(t!("Diskteki bir klasörü gösteren yeni bir Explorer penceresi, onu kim açmış olursa olsun (bir program ya da siz) kapanır ve aynı yer rustyfiles'ta açılır. Bu Bilgisayar ve Denetim Masası gibi disk dışı yerler Explorer'da kalır. rustyfiles çalışırken geçerlidir.")),
+                sw("catch-explorer", p, s.catch_explorer_windows, |s, v| s.catch_explorer_windows = v),
+        ));
+    }
     // The one switch for the jobs that need administrator rights (off by default; crate::admin_helper): Windows asks once when it is
     // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
     // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
     part_at(out.len(), Sub::Admin);
-    if crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed) {
+    if cfg!(windows) && (crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed)) {
         let on = crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed);
         let busy = crate::admin_helper::busy();
         let mut row = div().child(card(
@@ -6309,6 +6378,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     out.extend(archives);
     part_at(out.len(), Sub::Integration);
     // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
+    if cfg!(windows) {
     out.push(card(
         p,
         L::FolderOpen,
@@ -6333,6 +6403,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             window.refresh();
         }),
     ));
+    }
     out.push(card(
         p,
         L::Sparkles,
