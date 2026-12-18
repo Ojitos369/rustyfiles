@@ -562,6 +562,7 @@ impl FolderView {
 }
 
 #[cfg(test)]
+#[cfg(windows)] // rf-win test helpers that rf-linux lacks (audit finding 13)
 mod tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};

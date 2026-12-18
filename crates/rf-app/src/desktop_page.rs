@@ -257,6 +257,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
 }
 
 #[cfg(test)]
+#[cfg(windows)] // rf-win test helpers that rf-linux lacks (audit finding 13)
 mod tests {
     use std::collections::HashSet;
 

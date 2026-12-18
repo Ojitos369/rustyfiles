@@ -11999,6 +11999,7 @@ mod picker_single_pane_tests {
     }
 
     #[test]
+    #[cfg(windows)] // rf-linux's dock::layout::Rect has no width()/height()
     fn tab_drag_popup_rect_clamps_grab_offset_to_pill() {
         use super::tab_drag_popup_rect;
         use gpui_kit::{Point, px, size};
