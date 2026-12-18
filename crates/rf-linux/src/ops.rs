@@ -57,8 +57,31 @@ fn measure(p: &Path, m: &Meter, stop: &dyn Fn() -> bool) {
     }
 }
 
-/// The copied items of one source, as (source, its copy, is a folder), each folder after what it held.
-type Copied = Vec<(PathBuf, PathBuf, bool)>;
+/// What a file or link was when its copy ended: a move removes the source only while it is still
+/// that (the copy can be hours before the removal, and the file edited meanwhile, review v3 H1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+fn stamp(m: &std::fs::Metadata) -> Stamp {
+    Stamp { ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) }
+}
+
+/// Whether a file read as `before` and then `after`, giving `read` bytes, changed meanwhile. A read
+/// that stops short of the size it had and did not end with it grown is a short read (a network or
+/// FUSE file system can end early): not the whole file, so a move keeps the source (review v3 H2). A
+/// size of 0 says nothing (/proc).
+fn changed_while_read(before: &Stamp, after: &Stamp, read: u64) -> bool {
+    after.len != before.len || after.mtime != before.mtime || (before.len > 0 && read != before.len)
+}
+
+/// The copied items of one source, as (source, its copy, the file or link as copied; `None` for a
+/// folder), each folder after what it held.
+type Copied = Vec<(PathBuf, PathBuf, Option<Stamp>)>;
 
 struct Run<'a> {
     tracker: &'a Tracker,
@@ -317,7 +340,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// How the copy of one file ended.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    Whole,
+    Whole(Stamp),
     /// Copied as far as it read, but the source changed meanwhile (a log being written): a move keeps it.
     Changed,
     Cancelled,
@@ -335,7 +358,7 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Outcome> 
         if let Some(left) = left {
             run.note(dst, &left);
         }
-        return Ok(Outcome::Whole);
+        return Ok(Outcome::Whole(stamp(&md)));
     }
     // a pipe or a device would block the read, or never end
     if !md.is_file() {
@@ -343,6 +366,7 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Outcome> 
     }
     let mut from = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src)?;
     let before = from.metadata()?;
+    let start = stamp(&before);
     let (part, mut to) = Part::new(dst, |p| {
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p)
     })?;
@@ -375,8 +399,8 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Outcome> 
         }
     }
     // another program wrote to it meanwhile: the copy is what was read, and a move keeps the source
-    let after = from.metadata()?;
-    let changed = after.len() != before.len() || after.modified().ok() != before.modified().ok();
+    let after = stamp(&from.metadata()?);
+    let changed = changed_while_read(&start, &after, copied);
     to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
     if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
         let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
@@ -388,6 +412,17 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Outcome> 
         match to.sync_all() {
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
             r => r?,
+        }
+    }
+    // the copy verification from Settings, before the copy takes anything's place: Quick, the copy
+    // holds as many bytes as were read; Full, it holds the same bytes as the source (review v3 H2)
+    let verify = run.tracker.verify_mode();
+    if verify != crate::fastcopy::Verify::Off && !changed {
+        if to.metadata()?.len() != copied {
+            return Err(std::io::Error::other("the copy is not the size of what was read"));
+        }
+        if verify == crate::fastcopy::Verify::Full && !same_bytes(src, part.path())? {
+            return Err(std::io::Error::other("the copy does not hold the same bytes as the source"));
         }
     }
     // a network file system can say a failed write only at close, which dropping the file would not hear
@@ -403,7 +438,37 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Outcome> 
     if let Some(left) = left {
         run.note(dst, &left);
     }
-    Ok(if changed { Outcome::Changed } else { Outcome::Whole })
+    Ok(if changed { Outcome::Changed } else { Outcome::Whole(after) })
+}
+
+/// Whether two files hold the same bytes, both read again.
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let open = |p: &Path| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p);
+    let (mut fa, mut fb) = (open(a)?, open(b)?);
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = fill(&mut fa, &mut ba)?;
+        if n != fill(&mut fb, &mut bb)? || ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Reads until `buf` is full or the file ends.
+fn fill(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
 /// Copies `src` (file or folder) to `dst`, merging into a real folder that is there when the item
@@ -429,8 +494,8 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
     // a link in the source is copied as a link (`copy_file`), never followed into a folder
     if !md.is_dir() {
         return match copy_file(src, dst, run) {
-            Ok(Outcome::Whole) => {
-                run.copied.push((src.to_path_buf(), dst.to_path_buf(), false));
+            Ok(Outcome::Whole(st)) => {
+                run.copied.push((src.to_path_buf(), dst.to_path_buf(), Some(st)));
                 run.step(src);
                 true
             }
@@ -542,7 +607,7 @@ fn copy_dir_entries(src: &Path, dst: &Path, md: &std::fs::Metadata, run: &mut Ru
         }
     }
     let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(md.mode() & 0o7777));
-    run.copied.push((src.to_path_buf(), dst.to_path_buf(), true));
+    run.copied.push((src.to_path_buf(), dst.to_path_buf(), None));
     true
 }
 
@@ -564,16 +629,23 @@ fn finish_move(run: &mut Run, copied: Copied, dirs: HashSet<PathBuf>) -> bool {
         }
     }
     let mut ok = true;
-    for (p, to, dir) in copied {
+    for (p, to, copied_as) in copied {
         match (std::fs::symlink_metadata(&p), std::fs::symlink_metadata(&to)) {
-            (Ok(a), Ok(b)) if id_of(&a) != id_of(&b) => {}
+            (Ok(a), Ok(b)) if id_of(&a) != id_of(&b) => {
+                // changed since its copy ended: the copy is the older version, so the source stays (review v3 H1).
+                // (a folder has no stamp: removing what it held changes it, and a folder still holding something is not removed)
+                if copied_as.is_some_and(|st| st != stamp(&a)) {
+                    run.note(&p, "kept: it changed after it was copied, and the copy has the older version");
+                    continue;
+                }
+            }
             _ => {
                 run.fail(&p, &std::io::Error::other("kept: it could not be told apart from its copy"));
                 ok = false;
                 continue;
             }
         }
-        let r = if dir { std::fs::remove_dir(&p) } else { std::fs::remove_file(&p) };
+        let r = if copied_as.is_none() { std::fs::remove_dir(&p) } else { std::fs::remove_file(&p) };
         match r {
             Err(e) if e.raw_os_error() == Some(libc::ENOTEMPTY) => run.note(&p, "kept: it holds items that were not moved"),
             Err(e) => {
@@ -1573,4 +1645,57 @@ mod tests {
         assert!(times[1] < times[0]);
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// Review v3 H1: a move across file systems removes its sources at the end of the whole
+    /// operation; a file edited after its copy ended was removed with its new contents.
+    #[test]
+    fn a_move_keeps_a_source_changed_after_its_copy() {
+        let d = scratch("changed-after");
+        let t = tracker();
+        let meter = Meter::default();
+        let mut run = Run::new(&t, &meter);
+        run.sync = true;
+        for n in ["a", "b"] {
+            std::fs::write(d.join(n), b"old").unwrap();
+            assert!(copy_tree(&d.join(n), &d.join(format!("{n}.copy")), &mut run));
+        }
+        let copied = std::mem::take(&mut run.copied);
+        // edited between its copy and the removal
+        std::fs::write(d.join("a"), b"new text").unwrap();
+        assert!(finish_move(&mut run, copied, HashSet::new()));
+        assert_eq!(std::fs::read(d.join("a")).unwrap(), b"new text", "the changed source stays");
+        assert!(!d.join("b").exists(), "an unchanged source goes");
+        assert!(run.notes.iter().any(|n| n.contains("changed after it was copied")), "{:?}", run.notes);
+        assert!(run.errors.is_empty());
+    }
+
+    /// Review v3 H2: a read that ends before the size the file had is not a whole copy.
+    #[test]
+    fn a_short_read_is_not_a_whole_copy() {
+        let st = |len| Stamp { ino: 1, len, mtime: (5, 0), ctime: (5, 0) };
+        assert!(!changed_while_read(&st(10), &st(10), 10));
+        assert!(changed_while_read(&st(10), &st(10), 4), "short read, same size");
+        assert!(changed_while_read(&st(10), &st(12), 12), "grew");
+        assert!(!changed_while_read(&st(0), &st(0), 30), "/proc says 0 and has some");
+        let mut later = st(10);
+        later.mtime = (6, 0);
+        assert!(changed_while_read(&st(10), &later, 10));
+    }
+
+    /// Review v3 H2: the verification from Settings is honoured, and a full one passes a good copy.
+    #[test]
+    fn a_full_verification_passes_a_good_copy() {
+        let d = scratch("verify-full");
+        std::fs::create_dir_all(d.join("to")).unwrap();
+        std::fs::write(d.join("f"), vec![7u8; 3 << 20]).unwrap();
+        let t = tracker();
+        t.set_verify(crate::fastcopy::Verify::Full);
+        assert!(transfer(Transfer::Copy, &[d.join("f")], &d.join("to"), &t).unwrap());
+        assert_eq!(std::fs::read(d.join("to/f")).unwrap(), vec![7u8; 3 << 20]);
+        assert!(same_bytes(&d.join("f"), &d.join("to/f")).unwrap());
+        std::fs::write(d.join("g"), vec![7u8; 3 << 20]).unwrap();
+        std::fs::OpenOptions::new().write(true).open(d.join("g")).unwrap().write_all(b"x").unwrap();
+        assert!(!same_bytes(&d.join("f"), &d.join("g")).unwrap());
+    }
+
 }
