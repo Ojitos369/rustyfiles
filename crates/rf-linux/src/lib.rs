@@ -32,7 +32,13 @@ pub use platform::listing::{ListError, list_dir, stat_entry};
 
 /// Whether `program` is in a folder of $PATH (the desktop's helpers, such as notify-send, are optional).
 pub(crate) fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| is_executable_file(&d.join(program))))
+}
+
+/// A regular file somebody may run: a program that is there but has no execute bit would fail with "Permission denied".
+pub(crate) fn is_executable_file(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 pub fn has_subfolder(dir: &std::path::Path) -> Option<bool> {
