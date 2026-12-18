@@ -1187,7 +1187,7 @@ impl PropsView {
         if self.web_shortcut.is_some() {
             pages.push((Page::WebShortcut, t!("Kısayol")));
         }
-        if self.compat_exe.is_some() {
+        if cfg!(windows) && self.compat_exe.is_some() {
             pages.push((Page::Compat, t!("Uyumluluk")));
         }
         pages.push((Page::Security, t!("Güvenlik")));
@@ -1318,11 +1318,14 @@ impl PropsView {
                 ],
             ));
         }
-        out.push(
-            link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (önceki sürümler ve diğerleri)…"))
-                .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
-                .into_any_element(),
-        );
+        // (the Windows shell's property sheet, and Disk Cleanup, do not exist on Linux)
+        if cfg!(windows) {
+            out.push(
+                link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (önceki sürümler ve diğerleri)…"))
+                    .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
+                    .into_any_element(),
+            );
+        }
         out
     }
 
@@ -1465,7 +1468,7 @@ impl PropsView {
                     .into_any_element(),
             ],
         ));
-        if d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
+        if cfg!(windows) && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
             let letter = d.letter;
             out.push(
                 link_button(p, "cleanup", L::Eraser, t!("Disk Temizleme…"))
@@ -1476,11 +1479,13 @@ impl PropsView {
                     .into_any_element(),
             );
         }
-        out.push(
-            link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (araçlar, donanım, kota)…"))
-                .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
-                .into_any_element(),
-        );
+        if cfg!(windows) {
+            out.push(
+                link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (araçlar, donanım, kota)…"))
+                    .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
+                    .into_any_element(),
+            );
+        }
         out
     }
 
@@ -1810,7 +1815,7 @@ impl PropsView {
     }
 
     fn win_props_link(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        link_button(p, "win-props2", L::ExternalLink, t!("Windows özellikleri…")).when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties())).into_any_element()
+        link_button(p, "win-props2", L::ExternalLink, t!("Windows özellikleri…")).when(self.in_archive() || !cfg!(windows), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties())).into_any_element()
     }
 
     fn render_details(&self, p: &Palette) -> Vec<AnyElement> {

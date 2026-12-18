@@ -2828,7 +2828,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     let choices: Vec<_> = choices.into_iter().filter(|(b, _)| cfg!(windows) || *b != BackdropPref::Glass).collect();
     let control = dropdown("backdrop", p, s.backdrop_in_use(), choices, |s, v| s.backdrop = v);
     let mut notes: Vec<String> = Vec::new();
-    if !crate::settings::materials_available() && s.backdrop_in_use() != BackdropPref::Solid {
+    if cfg!(windows) && !crate::settings::materials_available() && s.backdrop_in_use() != BackdropPref::Solid {
         notes.push(t!("Bu Windows sürümünde malzeme yalnızca ana pencereye uygulanır; menüler ve açılır pencereler düz kalır.").to_string());
     }
     if s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() {
