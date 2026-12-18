@@ -166,7 +166,8 @@ impl FolderView {
         // Shift held: our menu with every command (issue 833: the settings promised that, and Shift opened Windows' classic menu
         // instead), or the classic menu by Settings › Menu › "Shift+right-click opens Windows' classic menu"; always, by the other setting
         let menu_set = &cx.global::<crate::settings::Settings>().menu;
-        if (shift && menu_set.shift_classic) || menu_set.always_classic {
+        // (Windows' classic menu does not exist elsewhere: an imported setting for it must not leave the right click without a menu)
+        if cfg!(windows) && ((shift && menu_set.shift_classic) || menu_set.always_classic) {
             self.show_native_menu(background, window, cx);
             return;
         }
@@ -703,9 +704,22 @@ impl FolderView {
             } else if rf_win::fileactions::is_runnable(&p) && !in_archive {
                 let run = move |_: &mut Window, _: &mut App| {
                     let p = p.clone();
+                    #[cfg(windows)]
                     rf_win::sta::run(move |owner| {
                         if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
                             log::warn!("runas: {e:#}");
+                        }
+                    });
+                    // (polkit's pkexec; waits for the program to end, so off this thread, and a failure is said)
+                    #[cfg(not(windows))]
+                    std::thread::spawn(move || {
+                        if let Err(e) = rf_win::shell::run_as_admin(&p) {
+                            log::warn!("run as administrator: {e:#}");
+                            let why = match e.downcast_ref::<rf_win::shell::Refusal>() {
+                                Some(r) => refusal_text(r),
+                                None => format!("{}: {e:#}", file_name_of(&p)),
+                            };
+                            tell_failure(t!("Yönetici olarak çalıştır").to_string(), why);
                         }
                     });
                 };
@@ -846,11 +860,8 @@ impl FolderView {
             let d = target_dir.clone();
             // "as administrator" is the row's side button, not a row of its own
             let da = d.clone();
-            v.push(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
-                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx))
-                    .side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())),
-            );
+            let item = Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx));
+            v.push(if can_run_elevated() { item.side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())) } else { item });
         }
         if single_dir && can_open_terminal(&target_dir) && crate::addons::installed(INALTERM).is_some() {
             let d = target_dir.clone();
@@ -976,11 +987,9 @@ impl FolderView {
             let d = dir.to_path_buf();
             // "as administrator" is the row's side button, not a row of its own
             let da = d.clone();
-            v.push(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
-                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx))
-                    .side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())),
-            );
+            let item = Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx));
+            // (on Linux only where pkexec is there: hallazgo 18)
+            v.push(if can_run_elevated() { item.side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())) } else { item });
             if crate::addons::installed(INALTERM).is_some() {
                 let d = dir.to_path_buf();
                 v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
@@ -2048,8 +2057,13 @@ pub(crate) fn open_terminal(d: PathBuf) {
         return;
     }
     std::thread::spawn(move || {
-        if can_open_terminal(&d) {
-            let _ = rf_win::shell::open_terminal(&d);
+        if can_open_terminal(&d)
+            && let Err(e) = rf_win::shell::open_terminal(&d)
+        {
+            log::warn!("terminal: {e:#}");
+            // (a terminal that cannot start is said, not dropped: on Linux it is the one the setting names)
+            #[cfg(not(windows))]
+            tell_failure(t!("Terminalde aç").to_string(), format!("{e:#}"));
         }
     });
 }
@@ -2084,8 +2098,74 @@ pub(crate) fn open_terminal_admin(d: PathBuf) {
             && let Err(e) = rf_win::shell::open_terminal_admin(&d)
         {
             log::warn!("terminal (admin): {e:#}");
+            // (Windows says it itself; on Linux a missing pkexec, a refused password or a terminal that cannot start is said here)
+            #[cfg(not(windows))]
+            tell_failure(t!("Terminalde yönetici olarak aç").to_string(), format!("{e:#}"));
         }
     });
+}
+
+/// Whether "as administrator" can be offered: always on Windows (it asks itself), on Linux where polkit's pkexec is installed.
+pub(crate) fn can_run_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        rf_win::shell::admin_available()
+    }
+}
+
+/// Why a program is not run as administrator, in the person's language and with how to fix it.
+#[cfg(not(windows))]
+fn refusal_text(r: &rf_win::shell::Refusal) -> String {
+    use rf_win::shell::Refusal as R;
+    let (text, p) = match r {
+        R::SharedTemp(p) => (t!("«{ruta}» está en una carpeta temporal compartida, así que no se ejecuta como administrador. Muévelo a tu carpeta personal."), p),
+        R::OtherOwner(p) => (t!("«{ruta}» pertenece a otro usuario, así que no se ejecuta como administrador."), p),
+        R::FileWritable(p) => (t!("Otros usuarios pueden modificar «{ruta}», así que no se ejecuta como administrador. Quítales el permiso de escritura con: chmod g-w,o-w \"{ruta}\""), p),
+        R::FolderWritable(p) => (t!("Otros usuarios pueden modificar la carpeta «{ruta}», que contiene el programa, así que no se ejecuta como administrador. Quítales el permiso de escritura con: chmod g-w,o-w \"{ruta}\""), p),
+    };
+    text.replace("{ruta}", &p.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn file_name_of(p: &std::path::Path) -> String {
+    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// What a worker thread has to tell the person (a failure that was only in the log): sent to the interface thread, which shows it
+/// in the active window ([`install_error_pump`], started with the app).
+#[cfg(not(windows))]
+static FAILURES: std::sync::OnceLock<futures::channel::mpsc::UnboundedSender<(String, String)>> = std::sync::OnceLock::new();
+
+#[cfg(not(windows))]
+pub(crate) fn tell_failure(title: String, text: String) {
+    match FAILURES.get() {
+        Some(tx) if tx.unbounded_send((title, text.clone())).is_ok() => {}
+        _ => log::warn!("a failure that could not be shown: {text}"),
+    }
+}
+
+/// Starts the interface-side half of [`tell_failure`]: once, at startup.
+#[cfg(not(windows))]
+pub(crate) fn install_error_pump(cx: &mut App) {
+    use futures::StreamExt;
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<(String, String)>();
+    if FAILURES.set(tx).is_err() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        while let Some((title, text)) = rx.next().await {
+            let _ = cx.update(|cx| {
+                if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                    let _ = w.update(cx, |_, window, cx| crate::prompt::notice(title, text, window, cx));
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// The kind of thing a menu is for, as far as "Show more options" goes: the folder's background, or an item by its extension (the

@@ -114,7 +114,22 @@ impl SubInfo {
         match (self.sub, crate::settings::dock_on_right()) {
             (Sub::DockLeft, true) => "Dock: üst ada",
             (Sub::DockRight, true) => "Dock: alt ada",
+            // (on Linux this page holds the default file manager only: nothing of Windows' shell)
+            (Sub::Integration, _) if !cfg!(windows) => "Masaüstü ile bütünleşme",
             _ => self.name,
+        }
+    }
+}
+
+impl SubInfo {
+    /// The card's description as shown: on Linux without the words that only mean something on Windows (Windows' own startup,
+    /// the File Explorer look, the Windows shell). Turkish source text, translated where it is drawn.
+    pub fn shown_blurb(&self) -> &'static str {
+        match self.sub {
+            Sub::GeneralStartup if !cfg!(windows) => "Açılışta ne açılır, oturum açınca başlatma, arka planda çalışma",
+            Sub::AppearanceWindow if !cfg!(windows) => "Animasyonlar, menüler, durum çubuğu",
+            Sub::Integration if !cfg!(windows) => "Varsayılan dosya yöneticisi ve klasör bağlantıları",
+            _ => self.blurb,
         }
     }
 }
@@ -185,9 +200,24 @@ pub fn cat_of(sub: Sub) -> Cat {
     info(sub).cat
 }
 
+/// A category's name as shown: "Dock and shell" is, on Linux, the page of the desktop integration alone.
+pub fn cat_label(label: &'static str) -> &'static str {
+    if !cfg!(windows) && label == "Dock ve kabuk" { "Sistem ve kabuk" } else { label }
+}
+
 /// A category's sub-pages that are ready, in order.
 pub fn subs(cat: Cat) -> Vec<&'static SubInfo> {
-    SUBS.iter().filter(|i| i.cat == cat && i.ready).collect()
+    SUBS.iter().filter(|i| i.cat == cat && i.ready && !hidden_here(i.sub)).collect()
+}
+
+/// A sub-page that is about something Windows only has (hallazgo 21): the Dock and its islands, rustyfiles' desktop, the
+/// administrator helper and DirectLook (the Explorer and desktop previewer). Not listed, not searched, on Linux.
+pub fn hidden_here(sub: Sub) -> bool {
+    !cfg!(windows)
+        && matches!(
+            sub,
+            Sub::DockGeneral | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::Desktop | Sub::Admin | Sub::LookWindow | Sub::LookContent | Sub::LookTypes
+        )
 }
 
 /// Where Settings stands: a category, and in it a sub-page or (`None`) the category's list of cards.
@@ -347,7 +377,7 @@ mod tests {
         }
         // every category has at least one sub-page that is ready (else it would be an empty entry in the list)
         for (cat, _, _) in CATS {
-            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu), "{cat:?} has nothing ready");
+            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu) || SUBS.iter().all(|i| i.cat != cat || hidden_here(i.sub)), "{cat:?} has nothing ready");
         }
     }
 

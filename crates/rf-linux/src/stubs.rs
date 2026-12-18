@@ -291,10 +291,47 @@ pub mod default_fm {
         roots.iter().any(|d| d.join("applications").join(DESKTOP_ID).is_file())
     }
 
+    /// One argument of a desktop entry's `Exec` line, as the Desktop Entry Specification writes it (hallazgo 28): in double
+    /// quotes, with `"`, `` ` ``, `$` and `\` preceded by a backslash, and then, since the line is a string value whose own escape
+    /// rule runs first, every backslash doubled (a literal backslash is four in the file); `%` is `%%`, or it would be a field
+    /// code. A path with a newline (or any control character) cannot be written on one line: it is turned into `?`, which
+    /// cannot start the program but cannot break out of the line either.
+    pub fn exec_quote(arg: &str) -> String {
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        for c in arg.chars() {
+            match c {
+                '"' | '`' | '$' => {
+                    out.push_str("\\\\");
+                    out.push(c);
+                }
+                '\\' => out.push_str("\\\\\\\\"),
+                '%' => out.push_str("%%"),
+                c if c.is_control() => out.push('?'),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn exec_arguments_follow_the_desktop_entry_spec() {
+        assert_eq!(exec_quote("/opt/rusty files/rf"), "\"/opt/rusty files/rf\"");
+        assert_eq!(exec_quote("/a\"b"), "\"/a\\\\\"b\"");
+        assert_eq!(exec_quote("/a$b`c"), "\"/a\\\\$b\\\\`c\"");
+        assert_eq!(exec_quote("/a\\b"), "\"/a\\\\\\\\b\"");
+        assert_eq!(exec_quote("/100%"), "\"/100%%\"");
+        assert_eq!(exec_quote("/a\nExec=evil"), "\"/a?Exec=evil\"");
+        assert!(entry_text("/x y/$HOME").contains("Exec=\"/x y/\\\\$HOME\" %U\n"));
+    }
+
     /// The desktop entry, written for this user when no package installed one (a build run from its folder).
     pub fn entry_text(exe: &str) -> String {
+        let exe = exec_quote(exe);
         format!(
-            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\nStartupWMClass=com.rustyfiles.linux\n"
+            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec={exe} %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\nStartupWMClass=com.rustyfiles.linux\n"
         )
     }
 
@@ -601,7 +638,7 @@ pub mod folder_custom {
     pub fn folder_icon(_dir: &Path) -> Option<(String, i32)> { None }
     pub fn folder_icon_info(_dir: &Path) -> Option<FolderIcon> { None }
     pub fn pick_icon(_owner: isize, _file: &str, _index: i32) -> Option<(String, i32)> { None }
-    pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { Ok(()) }
+    pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { anyhow::bail!("a folder's icon cannot be changed on Linux") }
 }
 
 pub mod ftp {
@@ -1061,7 +1098,7 @@ pub mod props {
     }
     pub fn media_props(_path: &Path) -> Vec<(&'static str, String)> { Vec::new() }
     pub fn editable(_path: &Path) -> Option<Editable> { None }
-    pub fn set_editable(_path: &Path, _old: &Editable, _new: &Editable) -> anyhow::Result<()> { Ok(()) }
+    pub fn set_editable(_path: &Path, _old: &Editable, _new: &Editable) -> anyhow::Result<()> { anyhow::bail!("file details cannot be changed on Linux") }
 }
 
 pub mod recycle_settings {

@@ -98,6 +98,11 @@ mod pin_label_tests {
 }
 
 pub fn drive_name(d: &Drive) -> String {
+    // Linux has no letters: a drive is its mount point, with its label before it when it has one ("Backup (/mnt/backup)")
+    if !cfg!(windows) {
+        let mount = d.root.display().to_string();
+        return if d.label.is_empty() { mount } else { format!("{} ({mount})", d.label) };
+    }
     if d.label.is_empty() {
         let kind = match d.kind {
             DriveKind::Removable => crate::t!("USB Sürücü"),

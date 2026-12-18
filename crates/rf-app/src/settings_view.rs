@@ -567,6 +567,8 @@ pub fn open_page(page: Page, cx: &mut App) {
 
 /// Opens a place of Settings. A category with one sub-page opens that sub-page (it has no list of cards).
 pub fn open_place(place: Place, cx: &mut App) {
+    // a page that is Windows' own (`--settings=dock`, `directlook`, a name nobody knows) is not shown on Linux: General opens
+    let place = if place.sub.is_some_and(nav::hidden_here) || nav::subs(place.cat).is_empty() { Place::cat(Cat::General) } else { place };
     let subs = nav::subs(place.cat);
     let place = match place.sub {
         None if subs.len() == 1 => Place::sub(subs[0].sub),
@@ -924,8 +926,43 @@ pub(crate) fn shell(p: &Palette) -> Div {
     v_flex().w_full().rounded(theme::RADIUS).bg(p.hover).border_1().border_color(p.border)
 }
 
+/// Settings that are Windows' own (its classic menu, its icons, its Explorer look, its search index, NTFS's fast Recycle Bin): their
+/// Turkish source titles.
+const WINDOWS_ONLY: &[&str] = &[
+    "Menülerde Windows simgeleri",
+    "Aynı komut iki menüde de varsa klasik olanı göster",
+    "Programların komutları",
+    "Her zaman klasik Windows menüsü",
+    "Shift+sağ tık Windows'un klasik menüsünü açsın",
+    "Kenar çubuğunda ve sekmelerde Windows simgeleri",
+    "Windows simgeleri",
+    "Yüklenirken Windows simgeleri",
+    "Windows Dosya Gezgini görünümü",
+    "Aramada Windows dizinini kullan",
+    "Hızlı Geri Dönüşüm Kutusu",
+    "HyperGlass ayarları",
+    "WSL'e kopyalarken indirme işaretini bırakma",
+    "Dosya Gezgini'nin ölçüleri",
+    "Kompakt menüler",
+    "Komut çubuğu yalnızca listenin üstünde",
+    // the Open / Save windows of other programs are the Windows DLL's
+    "Aç / Kaydet penceresinde de HyperGlass",
+    "Aç / Kaydet penceresinde kenar çubuğu açık",
+    "Aç / Kaydet penceresinin konumu",
+    "Windows'un Aç / Kaydet penceresini alan programlar",
+];
+
+fn windows_only(title: &str) -> bool {
+    WINDOWS_ONLY.iter().any(|k| *k == title || crate::i18n::t(k) == title)
+}
+
 /// One setting row.
 pub(crate) fn card(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
+    // (a setting that only does something on Windows is not shown, nor found by the search, on Linux: hallazgo 21. Out of the flow,
+    // so that the page's gap does not leave a hole where it was)
+    if !cfg!(windows) && windows_only(title) {
+        return div().absolute().into_any_element();
+    }
     shell(p)
         .child(card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control)))
         .into_any_element()
@@ -1041,6 +1078,9 @@ fn disk_kinds(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
 
 /// A card that opens to show `children` (state kept per `key`).
 fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
+    if !cfg!(windows) && windows_only(title) {
+        return div().absolute().into_any_element();
+    }
     let open = ui(cx).open.contains(key);
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
@@ -1082,6 +1122,9 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
 
 /// A child row inside an expander (no icon, indented like Files).
 pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
+    if !cfg!(windows) && windows_only(title) {
+        return div().absolute().into_any_element();
+    }
     note_setting(title, desc);
     let row = h_flex()
         .min_h(px(48.))
@@ -1258,7 +1301,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 .h(px(36.))
                 .when(!strip, |d| d.px_3())
                 .when(strip, |d| {
-                    let tip: SharedString = crate::i18n::t(label).into();
+                    let tip: SharedString = crate::i18n::t(nav::cat_label(label)).into();
                     d.justify_center().tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                 })
                 .gap_3()
@@ -1280,7 +1323,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                             .min_w_0()
                             .gap_2()
                             .items_center()
-                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::i18n::t(label))),
+                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::i18n::t(nav::cat_label(label)))),
                     )
                 })
                 .on_click({
@@ -1305,7 +1348,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     if page_shown && page == Some(Page::Ferry) {
         crate::ferry::page_seen(window.window_handle(), cx);
     }
-    let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
+    let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(nav::cat_label(c.2))).unwrap_or_default();
     let mut path: Option<AnyElement> = None;
     let (title, body): (String, Vec<AnyElement>) = if page_shown {
         match at.sub {
@@ -1314,8 +1357,12 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 let mut cards: Vec<AnyElement> = nav::subs(at.cat).into_iter().enumerate().map(|(i, info)| sub_card(p, i, info)).collect();
                 // "How rustyfiles runs" stands above General's sub-pages: the choice people ask about most (`run_mode`)
                 if at.cat == nav::Cat::General {
-                    cards.insert(0, run_mode_card(p, &s));
-                    cards.insert(1, launch_window_card(p, &s));
+                    // (the run modes are about Explorer, the Dock and the Windows shell: on Linux only the launch card)
+                    let at = if cfg!(windows) { 1 } else { 0 };
+                    if cfg!(windows) {
+                        cards.insert(0, run_mode_card(p, &s));
+                    }
+                    cards.insert(at, launch_window_card(p, &s));
                 }
                 (cat_name.to_string(), cards)
             }
@@ -1336,7 +1383,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
             }
         }
     } else {
-        let found = matching(collect(p, &s, cx), &query);
+        let found = matching(collect(p, &s, cx).into_iter().filter(|f| !nav::hidden_here(f.sub)).collect(), &query);
         let mut rows: Vec<AnyElement> = Vec::new();
         if found.is_empty() {
             rows.push(div().py_4().text_sm().text_color(p.text_secondary).child(t!("Eşleşen ayar yok")).into_any_element());
@@ -1456,7 +1503,8 @@ fn mark_found(title: String, window: &mut Window, cx: &mut App) {
 /// "İlgili ayarlar" at the end of a sub-page (`settings_related`): each a row with the setting's title and where it is; a click
 /// opens that sub-page with the row marked.
 fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
-    let links = crate::settings_related::related(sub);
+    // (never a link to a page that is hidden here)
+    let links: Vec<(Sub, &'static str)> = crate::settings_related::related(sub).iter().copied().filter(|(to, _)| !nav::hidden_here(*to)).collect();
     if links.is_empty() {
         return Vec::new();
     }
@@ -1596,7 +1644,7 @@ fn confirm_reset_all(window: &mut Window, cx: &mut App) {
 /// "Dosyalar › Arşivler": where a sub-page is, for a search result.
 fn path_text(sub: Sub) -> String {
     let info = nav::info(sub);
-    let cat = nav::CATS.iter().find(|c| c.0 == info.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
+    let cat = nav::CATS.iter().find(|c| c.0 == info.cat).map(|c| crate::i18n::t(nav::cat_label(c.2))).unwrap_or_default();
     if nav::subs(info.cat).len() > 1 { format!("{cat} › {}", crate::i18n::t(info.shown_name())) } else { cat.to_string() }
 }
 
@@ -1636,7 +1684,7 @@ fn sub_card(p: &Palette, i: usize, info: &'static nav::SubInfo) -> AnyElement {
             p,
             info.icon,
             title.into(),
-            Some(crate::i18n::t(info.blurb).into()),
+            Some(crate::i18n::t(info.shown_blurb()).into()),
             Some(Icon::new(L::ChevronRight).size(px(14.)).text_color(p.text_secondary).into_any_element()),
         ))
         .into_any_element()
@@ -1837,7 +1885,11 @@ fn launch_window_card(p: &Palette, s: &Settings) -> AnyElement {
         p,
         L::AppWindow,
         t!("Başka yerden açılan klasörler"),
-        Some(t!("Win+E, masaüstü, Explorer'ın yerine açılan klasörler ve diğer programlar: açık pencerede yeni bir sekmede ya da kendi penceresinde açılır.")),
+        Some(if cfg!(windows) {
+            t!("Win+E, masaüstü, Explorer'ın yerine açılan klasörler ve diğer programlar: açık pencerede yeni bir sekmede ya da kendi penceresinde açılır.")
+        } else {
+            t!("Başka bir programın ya da komut satırının açtığı klasörler: açık pencerede yeni bir sekmede ya da kendi penceresinde açılır.")
+        }),
         dropdown(
             "launch-newwin",
             p,
@@ -2772,9 +2824,11 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
             (BackdropPref::Glass, "HyperGlass".into()),
         ]
     };
+    // (HyperGlass bends and frosts the screen behind a Windows window through its compositor: no such thing on Linux)
+    let choices: Vec<_> = choices.into_iter().filter(|(b, _)| cfg!(windows) || *b != BackdropPref::Glass).collect();
     let control = dropdown("backdrop", p, s.backdrop_in_use(), choices, |s, v| s.backdrop = v);
     let mut notes: Vec<String> = Vec::new();
-    if !crate::settings::materials_available() && s.backdrop_in_use() != BackdropPref::Solid {
+    if cfg!(windows) && !crate::settings::materials_available() && s.backdrop_in_use() != BackdropPref::Solid {
         notes.push(t!("Bu Windows sürümünde malzeme yalnızca ana pencereye uygulanır; menüler ve açılır pencereler düz kalır.").to_string());
     }
     if s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() {
@@ -3661,7 +3715,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )));
     }
     // HyperGlass look, right under the backdrop card (index 3) while Glass is the material
-    if s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() {
+    if cfg!(windows) && (s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced()) {
         v.insert(3, (ag(AppearanceGroup::Theme), hyperglass_card(p, s, cx)));
     }
     // tint swatches
@@ -5471,11 +5525,12 @@ fn text_editor_card(p: &Palette, s: &Settings, code_editors: &[rf_win::editors::
         }
         out
     });
-    let mut choices: Vec<(String, String)> = vec![("Notepad".to_string(), "notepad.exe".to_string())];
+    // (Notepad is Windows'; on Linux the editors found for "Open in editor" are the choices, and "Automatic" is the system's own)
+    let mut choices: Vec<(String, String)> = if cfg!(windows) { vec![("Notepad".to_string(), "notepad.exe".to_string())] } else { Vec::new() };
     choices.extend(found.iter().map(|(n, e)| (n.to_string(), e.clone())));
     choices.extend(code_editors.iter().map(|e| (e.name.to_string(), e.exe.display().to_string())));
     let label = if s.text_editor_path.is_empty() {
-        t!("Otomatik: Not Defteri").to_string()
+        if cfg!(windows) { t!("Otomatik: Not Defteri").to_string() } else { t!("Otomatik: sistemin varsayılan metin düzenleyicisi").to_string() }
     } else {
         choices.iter().find(|(_, e)| e.eq_ignore_ascii_case(&s.text_editor_path)).map_or_else(|| s.text_editor_path.clone(), |(n, _)| n.clone())
     };
@@ -5504,6 +5559,58 @@ fn text_editor_card(p: &Palette, s: &Settings, code_editors: &[rf_win::editors::
 /// "Open in Terminal" starts this program (issue 224): the usual ones as buttons, any other one through "Browse". Windows Terminal's
 /// button opens a menu of its profiles, each with its own picture as Windows Terminal's new-tab menu shows it, and "Default profile".
 fn terminal_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
+    #[cfg(not(windows))]
+    {
+        let _ = cx;
+        return linux_terminal_card(p, s);
+    }
+    #[cfg(windows)]
+    windows_terminal_card(p, s, cx)
+}
+
+/// Linux's terminal choice (hallazgo 19): the terminals found in `$PATH`, "Automatic" (`$TERMINAL`, then the first one found) and
+/// "Browse" for any other program. What is chosen is what "Open in Terminal" starts (`rf_win::shell::open_terminal`).
+#[cfg(not(windows))]
+fn linux_terminal_card(p: &Palette, s: &Settings) -> AnyElement {
+    let installed = rf_win::shell::installed_terminals();
+    let label = if s.terminal_path.trim().is_empty() {
+        t!("Otomatik: $TERMINAL, yoksa kurulu ilk terminal").to_string()
+    } else {
+        s.terminal_path.clone()
+    };
+    let choices = installed.into_iter().enumerate().map(|(i, name)| {
+        let pick = name.clone();
+        button(("terminal-pick", i), p, name, move |_, cx| {
+            let pick = pick.clone();
+            settings::update(cx, move |s| {
+                s.terminal_path = pick;
+                s.terminal_profile.clear();
+            })
+        })
+    });
+    card(
+        p,
+        L::SquareTerminal,
+        t!("Terminal"),
+        Some(&label),
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .justify_end()
+            .children(choices)
+            .child(button("terminal-browse", p, t!("Gözat"), |window, cx| pick_into(window, cx, t!("Terminal seç"), PickTarget::Terminal)))
+            .child(button("terminal-reset", p, t!("Otomatik"), |_, cx| {
+                settings::update(cx, |s| {
+                    s.terminal_path.clear();
+                    s.terminal_profile.clear();
+                })
+            }))
+            .into_any_element(),
+    )
+}
+
+#[cfg(windows)]
+fn windows_terminal_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     const KNOWN: &[(&str, &str)] = &[("pwsh.exe", "PowerShell 7"), ("powershell.exe", "Windows PowerShell"), ("cmd.exe", "cmd")];
     let wt = rf_win::shell::is_windows_terminal(&s.terminal_path);
     let inalterm = rf_win::shell::is_inalterm(&s.terminal_path);
@@ -6004,7 +6111,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // while rustyfiles is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
     note_as(Sub::FilesArchives);
-    let archives = dfm_on.then(|| {
+    let archives = (cfg!(windows) && dfm_on).then(|| {
         card(
             p,
             L::FileArchive,
@@ -6032,19 +6139,25 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ]);
     out.push(reset_all_card(p));
     part_at(out.len(), Sub::GeneralStartup);
-    out.extend(vec![
+    if cfg!(windows) {
         // (also at the top of General's own page, above its sub-pages; here the search finds it)
-        run_mode_card(p, s),
+        out.push(run_mode_card(p, s));
+    }
+    out.extend(vec![
         launch_window_card(p, s),
         card(
             p,
             L::Power,
-            t!("Windows başladığında rustyfiles'ı aç"),
+            if cfg!(windows) { t!("Windows başladığında rustyfiles'ı aç") } else { t!("Oturum açıldığında rustyfiles'ı aç") },
             None,
-            switch("start-win", p, start_on, move |window, _| {
+            switch("start-win", p, start_on, move |window, cx| {
                 if let Ok(exe) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) {
                     if let Err(e) = rf_win::dialogs::set_start_with_windows(&exe, !start_on) {
                         log::warn!("start with Windows: {e}");
+                        // (the file in ~/.config/autostart could not be written: said, not only logged)
+                        if !cfg!(windows) {
+                            crate::prompt::notice(t!("Oturum açıldığında rustyfiles'ı aç"), format!("{e}"), window, cx);
+                        }
                     }
                 }
                 window.refresh();
@@ -6207,7 +6320,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::AppWindow,
             t!("Varsayılan dosya yöneticisi olarak ayarla"),
-            Some(t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi (aramadan ya da kısayolundan açılsa da) rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")),
+            Some(if cfg!(windows) { t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi (aramadan ya da kısayolundan açılsa da) rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.") } else { t!("Klasörler (ve dosya yöneticisi isteyen programlar) rustyfiles ile açılır. Yalnızca bu kullanıcı için (xdg-mime); istediğiniz an geri alınır.") }),
             switch("dfm", p, dfm_on, move |window, _| {
                 let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
                 std::thread::spawn(move || {
@@ -6221,19 +6334,21 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 window.refresh();
             }),
         ),
-        card(
-            p,
-            L::ExternalLink,
-            t!("Explorer'da açılan klasör pencereleri"),
-            Some(t!("Diskteki bir klasörü gösteren yeni bir Explorer penceresi, onu kim açmış olursa olsun (bir program ya da siz) kapanır ve aynı yer rustyfiles'ta açılır. Bu Bilgisayar ve Denetim Masası gibi disk dışı yerler Explorer'da kalır. rustyfiles çalışırken geçerlidir.")),
-            sw("catch-explorer", p, s.catch_explorer_windows, |s, v| s.catch_explorer_windows = v),
-        ),
     ]);
+    if cfg!(windows) {
+        out.push(card(
+                p,
+                L::ExternalLink,
+                t!("Explorer'da açılan klasör pencereleri"),
+                Some(t!("Diskteki bir klasörü gösteren yeni bir Explorer penceresi, onu kim açmış olursa olsun (bir program ya da siz) kapanır ve aynı yer rustyfiles'ta açılır. Bu Bilgisayar ve Denetim Masası gibi disk dışı yerler Explorer'da kalır. rustyfiles çalışırken geçerlidir.")),
+                sw("catch-explorer", p, s.catch_explorer_windows, |s, v| s.catch_explorer_windows = v),
+        ));
+    }
     // The one switch for the jobs that need administrator rights (off by default; crate::admin_helper): Windows asks once when it is
     // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
     // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
     part_at(out.len(), Sub::Admin);
-    if crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed) {
+    if cfg!(windows) && (crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed)) {
         let on = crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed);
         let busy = crate::admin_helper::busy();
         let mut row = div().child(card(
@@ -6309,6 +6424,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     out.extend(archives);
     part_at(out.len(), Sub::Integration);
     // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
+    if cfg!(windows) {
     out.push(card(
         p,
         L::FolderOpen,
@@ -6333,6 +6449,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             window.refresh();
         }),
     ));
+    }
     out.push(card(
         p,
         L::Sparkles,
@@ -6366,7 +6483,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ));
     // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
-    for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
+    for (i, (app, dir)) in s.dialog_folders.iter().enumerate().filter(|_| cfg!(windows)) {
         let key = app.clone();
         out.push(card(
             p,
@@ -6835,6 +6952,8 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
         }
         let r = match kind {
             0 => pick(owner, &title, Pick::File { filters: &f(&images) }),
+            // (on Linux a program has no extension: every file is offered)
+            1 | 4 | 5 | 6 if cfg!(not(windows)) => pick(owner, &title, Pick::File { filters: &[] }),
             1 | 4 | 5 | 6 => pick(owner, &title, Pick::File { filters: &f(&exe) }),
             7 => pick(owner, &title, Pick::File { filters: &[("QuickLook", "QuickLook.exe")] }),
             2 => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "rustyfiles-ayarlar.toml" }),
