@@ -1324,7 +1324,7 @@ pub mod fileactions {
             let mut head = [0u8; 4];
             std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && (head == *b"\x7fELF" || head[..2] == *b"#!")
         };
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) && program()
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) && program() && crate::shell::may_run_elevated(p)
     }
 
     /// A program that can be run as administrator, only where pkexec is there. The answer comes from a cache that a thread fills,
@@ -4890,28 +4890,62 @@ pub mod shell {
 
     // Administrator rights on Linux are polkit's pkexec (hallazgo 18): there is no "runas" verb. The actions are offered only
     // where it is installed.
+
+    /// A system program by its full path, looked for only in the folders root's own programs live in: never in the user's `$PATH`,
+    /// where anything the user (or a program running as the user) can write would be started with root's rights.
+    fn trusted_tool(name: &str) -> Option<String> {
+        ["/usr/bin", "/bin", "/run/wrappers/bin", "/usr/sbin", "/sbin"].iter().map(|d| Path::new(d).join(name)).find(|p| crate::is_executable_file(p)).map(|p| p.to_string_lossy().into_owned())
+    }
+
     pub fn admin_available() -> bool {
         // (asked once: the menus ask it every time one is drawn)
         static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *THERE.get_or_init(|| crate::on_path("pkexec"))
+        *THERE.get_or_init(|| trusted_tool("pkexec").is_some())
     }
 
     /// The command line that runs `argv` as root in `dir` through pkexec. pkexec cleans the environment and starts in the root's
     /// home, so the display variables go in again by `env` and the folder by a shell that changes to it and then becomes `argv`.
-    fn pkexec_argv(dir: &Path, argv: &[String], env: &[(String, String)]) -> Vec<String> {
-        let mut out = vec!["pkexec".to_string(), "env".to_string()];
+    /// `tools` are the full paths of pkexec, env and sh. The shell first says on stderr that the folder was entered and the program
+    /// is about to start ([`STARTED`]): what comes before that mark is pkexec's, what comes after is the program's.
+    fn pkexec_argv(dir: &Path, argv: &[String], env: &[(String, String)], tools: [&str; 3]) -> Vec<String> {
+        let [pkexec, env_bin, sh] = tools;
+        let mut out = vec![pkexec.to_string(), env_bin.to_string()];
         out.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
-        out.extend(["sh".to_string(), "-c".into(), "cd -- \"$1\" || exit 1; shift; exec \"$@\"".into(), "sh".into(), dir.to_string_lossy().into_owned()]);
+        out.extend([sh.to_string(), "-c".into(), format!("cd -- \"$1\" || exit 125; shift; printf '{STARTED_PRINTF}' >&2; exec \"$@\""), "sh".into(), dir.to_string_lossy().into_owned()]);
         out.extend(argv.iter().cloned());
         out
     }
 
-    /// Runs `argv` as root in `dir` and waits for it to end. A cancelled password is not an error (pkexec exits 126 when the dialog
-    /// was dismissed); pkexec's own failure (127: not authorized, or no agent to ask) is, and so is a program that failed with a
-    /// message, both with what was said.
+    /// What the elevated shell prints (as printf's format) and what the reader then finds at the start of the log.
+    const STARTED_PRINTF: &str = "\\001rf-started\\n";
+    const STARTED: &str = "\u{1}rf-started\n";
+    /// How much of what the elevated program said is kept and shown.
+    const LOG_CAP: usize = 4096;
+
+    /// What the end of the elevated command means. `said` is what it wrote on stderr. pkexec exits 126 when the dialog was dismissed
+    /// and 127 when it is not authorized or has no agent to ask, both BEFORE the program starts (no [`STARTED`] mark): a dismissed
+    /// dialog is no error. The same codes after the mark come from the program or from the shell that could not run it (a `noexec`
+    /// mount, a missing interpreter): a failure, with what was said.
+    fn elevated_outcome(code: Option<i32>, said: &str) -> anyhow::Result<()> {
+        let (started, said) = match said.strip_prefix(STARTED) {
+            Some(rest) => (true, rest.trim()),
+            None => (false, said.trim()),
+        };
+        match code {
+            Some(126) if !started => Ok(()),
+            Some(127) if !started => anyhow::bail!("{}", if said.is_empty() { "pkexec: not authorized" } else { said }),
+            Some(c) if c != 0 && !said.is_empty() => anyhow::bail!("{said}"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs `argv` as root in `dir` and waits for it to end; what [`elevated_outcome`] decides.
     fn run_elevated(dir: &Path, argv: &[String]) -> anyhow::Result<()> {
+        use std::io::Read;
         use std::process::Stdio;
-        anyhow::ensure!(admin_available(), "pkexec (polkit) is not installed");
+        let (Some(pkexec), Some(env_bin), Some(sh)) = (trusted_tool("pkexec"), trusted_tool("env"), trusted_tool("sh")) else {
+            anyhow::bail!("pkexec (polkit) is not installed");
+        };
         // only what a root X11 client needs: the user's runtime folder and session bus belong to the user, and root must not be
         // pointed at them
         let mut env: Vec<(String, String)> = ["DISPLAY", "XAUTHORITY"].iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect();
@@ -4923,39 +4957,46 @@ pub mod shell {
         }
         // (`exec` has no portable "--": the program is an absolute path, which no option looks like)
         anyhow::ensure!(argv.first().is_some_and(|a| a.starts_with('/')), "the program to run as administrator needs a full path");
-        let line = pkexec_argv(dir, argv, &env);
-        // the root program's own output goes to a file only this user can read, in the user's runtime folder; without such a
-        // folder it is not kept
-        let log = my_runtime_dir().map(|d| d.join(format!("rustyfiles-pkexec-{}-{}.log", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()))));
-        let stderr = match &log {
-            Some(l) => {
-                use std::os::unix::fs::OpenOptionsExt;
-                match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(l) {
-                    Ok(f) => Stdio::from(f),
-                    Err(_) => Stdio::null(),
+        let line = pkexec_argv(dir, argv, &env, [&pkexec, &env_bin, &sh]);
+        // what the root program says on stderr is read through a pipe, of which only the first [`LOG_CAP`] bytes are kept (the rest is
+        // read and dropped, so a noisy program neither fills a disk nor waits on a full pipe): no file for anyone to swap
+        let mut child = std::process::Command::new(&line[0]).args(&line[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| anyhow::anyhow!("pkexec: {e}"))?;
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let reader = child.stderr.take().map(|mut err| {
+            let said = said.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = err.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut keep = said.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = LOG_CAP.saturating_sub(keep.len());
+                    keep.extend_from_slice(&buf[..n.min(room)]);
                 }
+            })
+        });
+        let status = child.wait().map_err(|e| anyhow::anyhow!("pkexec: {e}"))?;
+        // (a program that left a process behind keeps the pipe open: its reader is not waited for beyond a moment)
+        for _ in 0..30 {
+            if reader.as_ref().is_none_or(|r| r.is_finished()) {
+                break;
             }
-            None => Stdio::null(),
-        };
-        let status = std::process::Command::new(&line[0]).args(&line[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr).status();
-        let said = log.as_ref().and_then(|l| std::fs::read_to_string(l).ok()).unwrap_or_default();
-        if let Some(l) = &log {
-            let _ = std::fs::remove_file(l);
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let status = status.map_err(|e| anyhow::anyhow!("pkexec: {e}"))?;
-        match status.code() {
-            Some(127) => anyhow::bail!("{}", if said.trim().is_empty() { "pkexec: not authorized".to_string() } else { said.trim().to_string() }),
-            // the program's own failure, when it said why (126: the password dialog was dismissed, which is no error)
-            Some(c) if c != 0 && c != 126 && !said.trim().is_empty() => anyhow::bail!("{}", said.trim()),
-            _ => Ok(()),
-        }
+        let said = String::from_utf8_lossy(&said.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+        elevated_outcome(status.code(), &said)
     }
 
     /// What runs inside the terminal of "as administrator": pkexec starts a root shell in the folder. The terminal itself is the
     /// user's, not root's (a root terminal cannot reach the user's session bus, and GNOME Terminal or Tilix would hand the window to
-    /// the user's own server and open a shell that is not root). When pkexec is dismissed (126) or refused (127), the terminal says so
-    /// and waits, instead of closing under the message.
-    const ADMIN_SCRIPT: &str = "pkexec sh -c 'cd -- \"$1\" || { printf \"cannot enter %s\\n\" \"$1\" >&2; exit 125; }; exec \"${SHELL:-/bin/sh}\"' sh \"$1\"; rc=$?; if [ $rc -eq 125 ] || [ $rc -eq 126 ] || [ $rc -eq 127 ]; then printf '\\npkexec: %s (%s)\\n' 'no administrator shell was started' \"$rc\"; printf 'Enter to close '; read -r _; fi";
+    /// the user's own server and open a shell that is not root). The root shell is run as a child that always ends with 0, so that
+    /// 125 (the folder cannot be entered), 126 (dismissed) and 127 (refused) can only be pkexec's and never the exit status of a
+    /// session that did start (`exit` after a failed command ends the shell with that command's 127). When pkexec did not start the
+    /// shell the terminal says so and waits, instead of closing under the message. `pkexec` and `sh` are full paths.
+    fn admin_script(pkexec: &str, sh: &str) -> String {
+        format!("{pkexec} {sh} -c 'cd -- \"$1\" || {{ printf \"cannot enter %s\\n\" \"$1\" >&2; exit 125; }}; s=${{SHELL:-/bin/sh}}; [ -x \"$s\" ] || s=/bin/sh; \"$s\"; exit 0' sh \"$1\"; rc=$?; if [ $rc -eq 125 ] || [ $rc -eq 126 ] || [ $rc -eq 127 ]; then printf '\\npkexec: %s (%s)\\n' 'no administrator shell was started' \"$rc\"; printf 'Enter to close '; read -r _; fi")
+    }
 
     /// `s` as one word of a POSIX shell line.
     fn sh_quote(s: &str) -> String {
@@ -4963,17 +5004,18 @@ pub mod shell {
     }
 
     /// The line that starts `terminal` with the root shell of [`ADMIN_SCRIPT`] in `dir`.
-    fn admin_terminal_argv(program: &str, dir: &Path) -> anyhow::Result<Vec<String>> {
+    fn admin_terminal_argv(program: &str, dir: &Path, pkexec: &str) -> anyhow::Result<Vec<String>> {
         let (exe, kind) = resolve_terminal(program);
         anyhow::ensure!(admin_terminal_supported(&kind), "{kind} cannot start a program with arguments the way this needs: choose another terminal in Settings (gnome-terminal, konsole, xfce4-terminal, xterm...) to open one as administrator");
         let mut argv = vec![exe];
         argv.extend(terminal_args(program, dir));
         argv.extend(terminal_exec_flag(program));
         let d = dir.to_string_lossy().into_owned();
+        let script = admin_script(pkexec, &trusted_tool("sh").unwrap_or_else(|| "/bin/sh".into()));
         if kind == "tilix" {
-            argv.push(format!("sh -c {} sh {}", sh_quote(ADMIN_SCRIPT), sh_quote(&d)));
+            argv.push(format!("sh -c {} sh {}", sh_quote(&script), sh_quote(&d)));
         } else {
-            argv.extend(["sh".into(), "-c".into(), ADMIN_SCRIPT.into(), "sh".into(), d]);
+            argv.extend(["sh".into(), "-c".into(), script, "sh".into(), d]);
         }
         Ok(argv)
     }
@@ -4981,16 +5023,17 @@ pub mod shell {
     /// Whether `argv` really starts pkexec as a program: the script handed to the shell begins with it (not just a mention of the
     /// word somewhere in the text), and so does the one string Tilix is given.
     fn runs_pkexec(argv: &[String]) -> bool {
-        argv.iter().any(|a| a.split_whitespace().next() == Some("pkexec") || a.strip_prefix("sh -c '").is_some_and(|r| r.starts_with("pkexec ")))
+        let is_pkexec = |s: &str| s.split_whitespace().next().is_some_and(|w| Path::new(w).file_name().is_some_and(|n| n == "pkexec"));
+        argv.iter().any(|a| is_pkexec(a) || a.strip_prefix("sh -c '").is_some_and(is_pkexec))
     }
 
     /// "Open in Terminal as administrator": the user's terminal, in `dir`, with a root shell (pkexec) in it. A terminal that cannot
     /// start is an error the caller shows; a refused password is shown by the terminal itself.
     pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
-        anyhow::ensure!(admin_available(), "pkexec (polkit) is not installed");
+        let pkexec = trusted_tool("pkexec").ok_or_else(|| anyhow::anyhow!("pkexec (polkit) is not installed"))?;
         let env = std::env::var("TERMINAL").ok();
         let program = terminal_to_start(&chosen_terminal(), env.as_deref(), &program_installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
-        let argv = admin_terminal_argv(&program, dir)?;
+        let argv = admin_terminal_argv(&program, dir, &pkexec)?;
         // the line must start pkexec: a terminal that ignored it would open a plain shell that only looks like an administrator's
         anyhow::ensure!(runs_pkexec(&argv), "the administrator command is missing");
         let mut child = std::process::Command::new(&argv[0])
@@ -5013,36 +5056,109 @@ pub mod shell {
         std::fs::metadata("/proc/self").map_or(u32::MAX, |m| m.uid())
     }
 
-    /// `$XDG_RUNTIME_DIR` when it is a folder of this user (the spec wants it owned by them and closed to others).
-    fn my_runtime_dir() -> Option<PathBuf> {
-        use std::os::unix::fs::MetadataExt;
-        let d = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
-        let m = std::fs::metadata(&d).ok()?;
-        (m.is_dir() && m.uid() == my_uid()).then_some(d)
+    /// Why a program is not run as root. The path in it is the one that is wrong (the file, or the folder above it).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Refusal {
+        /// The file is in a folder everyone writes (/tmp...).
+        SharedTemp(PathBuf),
+        /// The file or a folder above it belongs to someone who is neither root nor the user.
+        OtherOwner(PathBuf),
+        /// Others (or a group that is not the user's own) can write the file.
+        FileWritable(PathBuf),
+        /// Others (or a group that is not the user's own) can write a folder above the file, and so swap the file for theirs.
+        FolderWritable(PathBuf),
     }
 
-    /// Why `path` (already resolved) must not be run as root, or None: a program that another user owns, or that others may
-    /// write, would be run with root's rights by whoever changes it, and a shared temporary folder is that by definition.
-    fn elevation_refusal(path: &Path, owner: u32, mode: u32, me: u32) -> Option<String> {
+    impl std::fmt::Display for Refusal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Refusal::SharedTemp(p) => write!(f, "{} is in a shared temporary folder: it is not run as administrator", p.display()),
+                Refusal::OtherOwner(p) => write!(f, "{} belongs to another user: it is not run as administrator", p.display()),
+                Refusal::FileWritable(p) => write!(f, "{} can be written by others (chmod g-w,o-w fixes it): it is not run as administrator", p.display()),
+                Refusal::FolderWritable(p) => write!(f, "the folder {} can be written by others (chmod g-w,o-w fixes it): it is not run as administrator", p.display()),
+            }
+        }
+    }
+
+    impl std::error::Error for Refusal {}
+
+    /// Owner, group and mode of a file or folder.
+    #[derive(Clone, Copy, Debug)]
+    struct Node {
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    }
+
+    /// Whether group `gid` is the user's own private one (the usual `user:user` group of Ubuntu and Fedora): its id is the user's
+    /// and nobody else is in it, as a member or by primary group. `passwd` and `group` are the texts of /etc/passwd and /etc/group.
+    fn group_is_private_in(passwd: &str, group: &str, gid: u32, me: u32) -> bool {
+        if gid != me {
+            return false;
+        }
+        let field = |l: &str, i: usize| l.split(':').nth(i).map(str::to_string);
+        let num = |l: &str, i: usize| field(l, i).and_then(|v| v.parse::<u32>().ok());
+        let Some(my_name) = passwd.lines().find(|l| num(l, 2) == Some(me)).and_then(|l| field(l, 0)) else { return false };
+        // someone else whose main group it is
+        if passwd.lines().any(|l| num(l, 3) == Some(gid) && num(l, 2) != Some(me)) {
+            return false;
+        }
+        // someone else that was added to it
+        !group.lines().filter(|l| num(l, 2) == Some(gid)).any(|l| field(l, 3).unwrap_or_default().split(',').any(|m| !m.is_empty() && m != my_name))
+    }
+
+    fn group_is_private(gid: u32, me: u32) -> bool {
+        let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+        group_is_private_in(&read("/etc/passwd"), &read("/etc/group"), gid, me)
+    }
+
+    /// Why `chain` must not be run as root, or None. `chain[0]` is the file (already resolved) and the rest are the folders above it,
+    /// nearest first, up to `/`. Root would run what another user owns, or what others may write, with root's rights; and whoever
+    /// can write a folder above the file can swap it for his own, so those are looked at too. A shared temporary folder is all of
+    /// that by definition. `private` says whether a group is the user's own (see [`group_is_private_in`]): writing by it is the
+    /// user's own writing. A folder others write is harmless when its sticky bit is set (they cannot rename what is not theirs).
+    fn elevation_refusal_in(chain: &[(PathBuf, Node)], me: u32, private: &dyn Fn(u32) -> bool) -> Option<Refusal> {
+        let (path, _) = chain.first()?;
         if ["/tmp", "/var/tmp", "/dev/shm"].iter().any(|t| path.starts_with(t)) {
-            return Some(format!("{} is in a shared temporary folder", path.display()));
+            return Some(Refusal::SharedTemp(path.clone()));
         }
-        if owner != 0 && owner != me {
-            return Some(format!("{} belongs to another user", path.display()));
-        }
-        if mode & 0o022 != 0 {
-            return Some(format!("{} can be written by others", path.display()));
+        let others_write = |n: &Node, dir: bool| !(dir && n.mode & 0o1000 != 0) && (n.mode & 0o002 != 0 || (n.mode & 0o020 != 0 && !private(n.gid)));
+        for (i, (p, n)) in chain.iter().enumerate() {
+            if n.uid != 0 && n.uid != me {
+                return Some(Refusal::OtherOwner(p.clone()));
+            }
+            if others_write(n, i > 0) {
+                return Some(if i == 0 { Refusal::FileWritable(path.clone()) } else { Refusal::FolderWritable(p.clone()) });
+            }
         }
         None
     }
 
-    /// Runs the program `path` as root (the menu's "Run as administrator"); waits for it to end.
-    pub fn run_as_admin(path: &Path) -> anyhow::Result<()> {
+    /// [`elevation_refusal_in`] for a real file: reads the file and every folder above it. It touches the disk, so not on the
+    /// interface thread. A window of time remains between this look and the program starting (a folder that is swapped in between
+    /// by someone who can write above it is caught by the folder check only for the folders that are fixed): a known limit.
+    fn elevation_refusal(path: &Path) -> anyhow::Result<Option<Refusal>> {
         use std::os::unix::fs::MetadataExt;
+        let node = |p: &Path| std::fs::metadata(p).map(|m| Node { uid: m.uid(), gid: m.gid(), mode: m.mode() }).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()));
+        let mut chain = vec![(path.to_path_buf(), node(path)?)];
+        for a in path.ancestors().skip(1) {
+            chain.push((a.to_path_buf(), node(a)?));
+        }
+        let me = my_uid();
+        Ok(elevation_refusal_in(&chain, me, &|g| group_is_private(g, me)))
+    }
+
+    /// For the menu (on a thread, not the interface's): whether `path` may be offered "as administrator".
+    pub(crate) fn may_run_elevated(path: &Path) -> bool {
+        std::fs::canonicalize(path).ok().is_some_and(|p| matches!(elevation_refusal(&p), Ok(None)))
+    }
+
+    /// Runs the program `path` as root (the menu's "Run as administrator"); waits for it to end. A [`Refusal`] is the error when
+    /// the program is not one root may run.
+    pub fn run_as_admin(path: &Path) -> anyhow::Result<()> {
         let path = std::fs::canonicalize(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        let m = std::fs::metadata(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        if let Some(why) = elevation_refusal(&path, m.uid(), m.mode(), my_uid()) {
-            anyhow::bail!("{why}: it is not run as administrator");
+        if let Some(why) = elevation_refusal(&path)? {
+            return Err(why.into());
         }
         // the folder comes from the resolved path, not from a link that may point elsewhere
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("/"));
@@ -5061,6 +5177,8 @@ pub mod shell {
     mod tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
+
+        const PK: &str = "/usr/bin/pkexec";
 
         fn scratch(name: &str) -> PathBuf {
             let d = std::env::temp_dir().join(format!("rf-shell-{name}-{}", std::process::id()));
@@ -5099,24 +5217,24 @@ pub mod shell {
 
         #[test]
         fn the_administrator_terminal_is_the_users_with_a_root_shell_inside() {
-            let a = admin_terminal_argv("gnome-terminal", Path::new("/tmp/a b")).unwrap();
+            let a = admin_terminal_argv("gnome-terminal", Path::new("/tmp/a b"), PK).unwrap();
             assert_eq!(&a[..3], ["gnome-terminal", "--working-directory=/tmp/a b", "--"]);
             assert_eq!(&a[3..5], ["sh", "-c"]);
-            assert!(a[5].starts_with("pkexec sh -c "), "{}", a[5]);
+            assert!(a[5].starts_with(&format!("{PK} {} -c ", trusted_tool("sh").unwrap_or_else(|| "/bin/sh".into()))), "{}", a[5]);
             assert_eq!(&a[6..], ["sh", "/tmp/a b"]);
-            assert_eq!(&admin_terminal_argv("xfce4-terminal", Path::new("/x")).unwrap()[..3], ["xfce4-terminal", "--working-directory=/x", "-x"]);
-            assert_eq!(&admin_terminal_argv("konsole", Path::new("/x")).unwrap()[..3], ["konsole", "--workdir=/x", "-e"]);
-            assert_eq!(&admin_terminal_argv("wezterm", Path::new("/x")).unwrap()[..4], ["wezterm", "start", "--cwd=/x", "--"]);
+            assert_eq!(&admin_terminal_argv("xfce4-terminal", Path::new("/x"), PK).unwrap()[..3], ["xfce4-terminal", "--working-directory=/x", "-x"]);
+            assert_eq!(&admin_terminal_argv("konsole", Path::new("/x"), PK).unwrap()[..3], ["konsole", "--workdir=/x", "-e"]);
+            assert_eq!(&admin_terminal_argv("wezterm", Path::new("/x"), PK).unwrap()[..4], ["wezterm", "start", "--cwd=/x", "--"]);
             // kitty and foot take the command as the rest of the line
-            assert_eq!(&admin_terminal_argv("kitty", Path::new("/x")).unwrap()[..3], ["kitty", "--directory=/x", "sh"]);
+            assert_eq!(&admin_terminal_argv("kitty", Path::new("/x"), PK).unwrap()[..3], ["kitty", "--directory=/x", "sh"]);
             // Tilix takes one string, quoted for a shell, even when the folder has a quote in it
-            let t = admin_terminal_argv("tilix", Path::new("/x/it's")).unwrap();
+            let t = admin_terminal_argv("tilix", Path::new("/x/it's"), PK).unwrap();
             assert_eq!(&t[..3], ["tilix", "--working-directory=/x/it's", "-e"]);
             assert_eq!(t.len(), 4);
             let words = std::process::Command::new("sh").args(["-c", "eval \"set -- $1\"; printf '%s\\n' \"$#\" \"$1\" \"$2\" \"$4\" \"$5\"", "sh", &t[3]]).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&words.stdout), format!("5\nsh\n-c\nsh\n/x/it's\n"));
             // the script is valid shell
-            let ok = std::process::Command::new("sh").args(["-n", "-c", ADMIN_SCRIPT]).status().unwrap();
+            let ok = std::process::Command::new("sh").args(["-n", "-c", &admin_script(PK, "/bin/sh")]).status().unwrap();
             assert!(ok.success());
         }
 
@@ -5125,7 +5243,7 @@ pub mod shell {
             // cd and exec take "--": the folder "-x" is entered, not read as an option (pkexec itself is left out here)
             let d = scratch("dash");
             std::fs::create_dir_all(d.join("-x")).unwrap();
-            let script = ADMIN_SCRIPT.replace("pkexec ", "");
+            let script = admin_script(PK, "/bin/sh").replace(&format!("{PK} /bin/sh"), "sh");
             let out = std::process::Command::new("sh").current_dir(&d).args(["-c", &script, "sh", "-x"]).env("SHELL", "/bin/pwd").output().unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).trim_end().ends_with("/-x"), "{:?}", out);
             // a folder that cannot be entered says so and waits for Enter instead of closing under the message
@@ -5165,10 +5283,10 @@ pub mod shell {
             assert_eq!((exe.as_str(), kind.as_str()), (lk2.as_str(), "x-terminal-emulator2"));
             assert!(!admin_terminal_supported("mate-terminal") && !admin_terminal_supported("terminator") && !admin_terminal_supported("lxterminal") && !admin_terminal_supported("qterminal"));
             assert!(admin_terminal_supported("x-terminal-emulator") && admin_terminal_supported("konsole") && admin_terminal_supported("mate-terminal.wrapper"));
-            assert!(admin_terminal_argv("mate-terminal", Path::new("/x")).is_err());
-            assert!(admin_terminal_argv("/usr/bin/terminator", Path::new("/x")).is_err());
+            assert!(admin_terminal_argv("mate-terminal", Path::new("/x"), PK).is_err());
+            assert!(admin_terminal_argv("/usr/bin/terminator", Path::new("/x"), PK).is_err());
             // the guard looks at the program, not at the text of the script
-            assert!(runs_pkexec(&admin_terminal_argv("konsole", Path::new("/x")).unwrap()) && runs_pkexec(&admin_terminal_argv("tilix", Path::new("/x")).unwrap()));
+            assert!(runs_pkexec(&admin_terminal_argv("konsole", Path::new("/x"), PK).unwrap()) && runs_pkexec(&admin_terminal_argv("tilix", Path::new("/x"), PK).unwrap()));
             assert!(!runs_pkexec(&["xterm".into(), "-e".into(), "sh".into(), "-c".into(), "echo pkexec".into()]));
             let _ = std::fs::remove_dir_all(&d);
         }
@@ -5184,21 +5302,145 @@ pub mod shell {
             let _ = std::fs::remove_dir_all(&d);
         }
 
+        fn node(uid: u32, gid: u32, mode: u32) -> Node {
+            Node { uid, gid, mode }
+        }
+
+        /// A file with the folders above it (`/home/u` and `/home` and `/`), nearest first.
+        fn chain(path: &str, file: Node, dirs: [Node; 3]) -> Vec<(PathBuf, Node)> {
+            let mut v = vec![(PathBuf::from(path), file)];
+            for (d, n) in ["/home/u", "/home", "/"].iter().zip(dirs) {
+                v.push((PathBuf::from(*d), n));
+            }
+            v
+        }
+
         #[test]
         fn root_does_not_run_what_others_own_or_write() {
-            assert!(elevation_refusal(Path::new("/usr/bin/x"), 0, 0o755, 1000).is_none());
-            assert!(elevation_refusal(Path::new("/home/u/x"), 1000, 0o700, 1000).is_none());
-            assert!(elevation_refusal(Path::new("/home/u/x"), 1001, 0o755, 1000).is_some());
-            assert!(elevation_refusal(Path::new("/home/u/x"), 1000, 0o775, 1000).is_some());
-            assert!(elevation_refusal(Path::new("/home/u/x"), 0, 0o757, 1000).is_some());
-            assert!(elevation_refusal(Path::new("/tmp/x"), 1000, 0o700, 1000).is_some());
+            let dirs = [node(1000, 1000, 0o755), node(0, 0, 0o755), node(0, 0, 0o755)];
+            let none = |_: u32| false;
+            let mine = |g: u32| g == 1000;
+            let check = |path: &str, f: Node, d: [Node; 3], pr: &dyn Fn(u32) -> bool| elevation_refusal_in(&chain(path, f, d), 1000, pr);
+            assert_eq!(check("/home/u/x", node(0, 0, 0o755), dirs, &none), None);
+            assert_eq!(check("/home/u/x", node(1000, 1000, 0o700), dirs, &none), None);
+            assert!(matches!(check("/home/u/x", node(1001, 1001, 0o755), dirs, &none), Some(Refusal::OtherOwner(_))));
+            assert!(matches!(check("/home/u/x", node(0, 0, 0o757), dirs, &none), Some(Refusal::FileWritable(_))));
+            assert!(matches!(check("/tmp/x", node(1000, 1000, 0o700), dirs, &none), Some(Refusal::SharedTemp(_))));
+            // g+w: refused for a group that others are in, fine for the user's own private one
+            assert!(matches!(check("/home/u/x", node(1000, 1000, 0o775), dirs, &none), Some(Refusal::FileWritable(_))));
+            assert_eq!(check("/home/u/x", node(1000, 1000, 0o775), dirs, &mine), None);
+            assert!(matches!(check("/home/u/x", node(1000, 50, 0o775), dirs, &mine), Some(Refusal::FileWritable(_))));
+            // a folder above it that others write (0777 without sticky, or a shared group) lets them swap the file
+            let open = [node(1000, 1000, 0o755), node(0, 0, 0o777), node(0, 0, 0o755)];
+            assert!(matches!(check("/home/u/x", node(1000, 1000, 0o700), open, &none), Some(Refusal::FolderWritable(p)) if p == Path::new("/home")));
+            let shared = [node(1000, 1000, 0o755), node(0, 0, 0o755), node(0, 50, 0o775)];
+            assert!(matches!(check("/home/u/x", node(1000, 1000, 0o700), shared, &mine), Some(Refusal::FolderWritable(p)) if p == Path::new("/")));
+            // sticky keeps others from renaming what is not theirs
+            let sticky = [node(1000, 1000, 0o755), node(0, 0, 0o1777), node(0, 0, 0o755)];
+            assert_eq!(check("/home/u/x", node(1000, 1000, 0o700), sticky, &none), None);
+            // a folder of another user
+            let foreign = [node(1001, 1001, 0o755), node(0, 0, 0o755), node(0, 0, 0o755)];
+            assert!(matches!(check("/home/u/x", node(1000, 1000, 0o700), foreign, &none), Some(Refusal::OtherOwner(p)) if p == Path::new("/home/u")));
+        }
+
+        #[test]
+        fn a_private_group_is_the_users_alone() {
+            let passwd = "root:x:0:0::/root:/bin/sh\nme:x:1000:1000::/home/me:/bin/sh\nother:x:1001:1001::/home/o:/bin/sh\nstaff:x:1002:50::/h:/bin/sh\n";
+            let group = "root:x:0:\nme:x:1000:\nother:x:1001:\nusers:x:50:me,other\nshared:x:1000:me,other\n";
+            assert!(group_is_private_in(passwd, "me:x:1000:\nusers:x:50:me,other\n", 1000, 1000));
+            assert!(group_is_private_in(passwd, "me:x:1000:me\n", 1000, 1000));
+            // another member
+            assert!(!group_is_private_in(passwd, group, 1000, 1000));
+            // another user whose main group it is
+            assert!(!group_is_private_in("me:x:1000:1000::/h:/bin/sh\nmate:x:1001:1000::/h:/bin/sh\n", "me:x:1000:\n", 1000, 1000));
+            // a group that is not the user's id, or a user that is not there
+            assert!(!group_is_private_in(passwd, group, 50, 1000));
+            assert!(!group_is_private_in("", "", 1000, 1000));
+        }
+
+        #[test]
+        fn a_refusal_names_the_fix() {
+            let f = Refusal::FileWritable(PathBuf::from("/home/u/x")).to_string();
+            assert!(f.contains("/home/u/x") && f.contains("chmod g-w,o-w"), "{f}");
+            let d = Refusal::FolderWritable(PathBuf::from("/srv")).to_string();
+            assert!(d.contains("folder /srv") && d.contains("chmod"), "{d}");
+        }
+
+        #[test]
+        fn a_real_file_in_a_private_folder_of_the_user_may_run_but_not_one_others_write() {
+            let d = scratch("refuse");
+            // (the scratch folder is under /tmp: a shared temporary folder, always refused)
+            let f = d.join("x");
+            std::fs::write(&f, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(elevation_refusal(&f), Ok(Some(Refusal::SharedTemp(_)))));
+            assert!(!may_run_elevated(&f));
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
         fn pkexec_gets_the_display_the_folder_and_the_program() {
-            let line = pkexec_argv(Path::new("/tmp/a b"), &["/usr/bin/konsole".into(), "--workdir=/tmp/a b".into()], &[("DISPLAY".into(), ":0".into())]);
-            assert_eq!(&line[..4], ["pkexec", "env", "DISPLAY=:0", "sh"]);
-            assert_eq!(&line[4..], ["-c", "cd -- \"$1\" || exit 1; shift; exec \"$@\"", "sh", "/tmp/a b", "/usr/bin/konsole", "--workdir=/tmp/a b"]);
+            let line = pkexec_argv(Path::new("/tmp/a b"), &["/usr/bin/konsole".into(), "--workdir=/tmp/a b".into()], &[("DISPLAY".into(), ":0".into())], ["/usr/bin/pkexec", "/usr/bin/env", "/bin/sh"]);
+            assert_eq!(&line[..4], ["/usr/bin/pkexec", "/usr/bin/env", "DISPLAY=:0", "/bin/sh"]);
+            assert_eq!(line[4], "-c");
+            assert_eq!(&line[6..], ["sh", "/tmp/a b", "/usr/bin/konsole", "--workdir=/tmp/a b"]);
+        }
+
+        /// Runs the elevated shell of [`pkexec_argv`] without pkexec, and gives its exit code and stderr.
+        fn run_inner(dir: &str, program: &str, args: &[&str]) -> (Option<i32>, String) {
+            let mut argv = vec![program.to_string()];
+            argv.extend(args.iter().map(|a| a.to_string()));
+            let line = pkexec_argv(Path::new(dir), &argv, &[], ["pkexec", "/usr/bin/env", "/bin/sh"]);
+            let out = std::process::Command::new(&line[1]).args(&line[2..]).stdin(std::process::Stdio::null()).output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+
+        #[test]
+        fn only_pkexecs_126_is_a_dismissed_dialog() {
+            let d = scratch("rc126");
+            let dir = d.to_string_lossy().into_owned();
+            // the dialog was dismissed: pkexec's 126 with no mark in front of it
+            assert!(elevated_outcome(Some(126), "Error executing command as another user: Request dismissed\n").is_ok());
+            // pkexec refused: 127 before the mark
+            assert!(elevated_outcome(Some(127), "Error executing command as another user: Not authorized\n").is_err());
+            // a program that cannot be started (no execute right: the shell's 126) has passed the mark: it is a failure with its message
+            let plain = d.join("plain");
+            std::fs::write(&plain, "x").unwrap();
+            let (code, said) = run_inner(&dir, &plain.to_string_lossy(), &[]);
+            assert_eq!(code, Some(126));
+            assert!(said.starts_with(STARTED), "{said:?}");
+            assert!(elevated_outcome(code, &said).is_err(), "{said:?}");
+            // a program that ends with 126 on its own after saying why
+            let (code, said) = run_inner(&dir, "/bin/sh", &["-c", "echo boom >&2; exit 126"]);
+            assert_eq!(code, Some(126));
+            assert_eq!(elevated_outcome(code, &said).unwrap_err().to_string(), "boom");
+            // one that ends well says nothing wrong, and a folder that cannot be entered is a failure with its message
+            let (code, said) = run_inner(&dir, "/bin/true", &[]);
+            assert!(elevated_outcome(code, &said).is_ok());
+            let (code, said) = run_inner("/no/such/folder", "/bin/true", &[]);
+            assert_eq!(code, Some(125));
+            assert!(elevated_outcome(code, &said).is_err());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn the_log_of_the_elevated_program_is_cut() {
+            let said = format!("{STARTED}{}", "x".repeat(10_000));
+            // (the reader keeps LOG_CAP bytes: here the message is what a reader of that size would have)
+            let kept = &said[..LOG_CAP];
+            assert!(elevated_outcome(Some(1), kept).unwrap_err().to_string().len() <= LOG_CAP);
+        }
+
+        #[test]
+        fn the_root_shell_of_the_terminal_always_ends_with_zero() {
+            // a session that ends with the 127 of a failed command is no failed start: no message, no waiting for Enter
+            let script = admin_script(PK, "/bin/sh").replace(&format!("{PK} /bin/sh"), "sh");
+            let out = std::process::Command::new("sh").args(["-c", "printf 'exit 127\\n' | sh -c \"$1\" sh /", "sh", &script]).env("SHELL", "/bin/sh").output().unwrap();
+            assert!(out.status.success() && !String::from_utf8_lossy(&out.stdout).contains("no administrator shell"), "{out:?}");
+            // (an empty stdin: the shell ends at once with 0; that one with the stand-in for a refused pkexec says so)
+            let refused = admin_script("sh -c 'exit 126' --", "/bin/sh");
+            let out = std::process::Command::new("sh").args(["-c", &refused, "sh", "/"]).stdin(std::process::Stdio::null()).output().unwrap();
+            assert!(String::from_utf8_lossy(&out.stdout).contains("no administrator shell was started"), "{out:?}");
         }
 
         #[test]
