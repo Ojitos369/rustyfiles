@@ -137,6 +137,8 @@ pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn 
     let mut st = SearchStats::default();
     let mut batch: Vec<SearchHit> = Vec::new();
     let mut sent_at = Instant::now();
+    // (records the kernel could not give: no name to show, but not dropped without a word, finding 8)
+    let mut unreadable = 0usize;
     let mut stack: Vec<(PathBuf, usize)> = if q.max_results > 0 { vec![(root, 0)] } else { Vec::new() };
     'walk: while let Some((dir, depth)) = stack.pop() {
         // the pseudo file systems are not files anyone looks for, and /proc holds links into every process
@@ -157,7 +159,10 @@ pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn 
                 st.cancelled = true;
                 break 'walk;
             }
-            let Ok(de) = item else { continue };
+            let Ok(de) = item else {
+                unreadable += 1;
+                continue;
+            };
             st.entries_scanned += 1;
             let os_name = de.file_name();
             let name = crate::listing::display_name(&os_name);
@@ -193,6 +198,9 @@ pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn 
             on_batch(std::mem::take(&mut batch));
             sent_at = Instant::now();
         }
+    }
+    if st.skipped_dirs > 0 || unreadable > 0 {
+        log::warn!("search {}: {} folders could not be read, {unreadable} entries could not be read", q.root.display(), st.skipped_dirs);
     }
     if st.cancelled {
         // a cancelled search delivers nothing more (as on Windows): the view has moved on

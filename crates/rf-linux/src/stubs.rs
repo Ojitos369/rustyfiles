@@ -701,6 +701,10 @@ pub mod hotkey {
     pub fn set_second_handler(_f: impl Fn() + Send + 'static) {}
 }
 
+/// No file index on Linux (audit finding 6, chosen on purpose): every search answers `None`, which
+/// rf-app reads as "no index", so it walks the folder with crate::search (cancelable, in batches,
+/// links not followed, depth capped). An in-memory index kept fresh by inotify would cost a watch
+/// per folder of every indexed root; worth it only if walking turns out too slow on real trees.
 pub mod indexer {
     use std::path::{Path, PathBuf};
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
