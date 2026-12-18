@@ -4991,13 +4991,16 @@ pub mod tree_watch {
     pub struct TreeChanges {
         pub paths: Vec<PathBuf>,
         pub rescan: bool,
+        /// Linux only: the tree could not be watched (too many folders for inotify). It comes after
+        /// `watch_tree` answered Ok, because the tree is walked on the watch's thread (H1).
+        pub error: Option<String>,
     }
 
     /// Audit finding 10: this answered Ok without watching anything, so the organizer's rules with
     /// subfolders never ran by themselves. Now one inotify watch per folder of the tree.
     pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeChanges) + Send + Sync + 'static) -> anyhow::Result<TreeWatch> {
         let dir = crate::listing::resolve(dir);
-        Ok(TreeWatch(crate::inotify::watch_tree(&dir, debounce, move |b| on_change(TreeChanges { paths: b.paths, rescan: b.rescan }))?))
+        Ok(TreeWatch(crate::inotify::watch_tree(&dir, debounce, move |b| on_change(TreeChanges { paths: b.paths, rescan: b.rescan, error: b.error }))?))
     }
 }
 

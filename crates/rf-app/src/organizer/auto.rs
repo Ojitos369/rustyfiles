@@ -169,7 +169,17 @@ pub fn sync(cx: &mut App) {
             let _ = tx.lock().unwrap().unbounded_send(Msg { key: key.clone(), paths, rescan, attempt: 0 });
         };
         if w.tree {
-            match rf_win::tree_watch::watch_tree(&w.folder, SETTLE, move |c| send(c.paths, c.rescan)) {
+            match rf_win::tree_watch::watch_tree(&w.folder, SETTLE, move |c| {
+                // Linux walks the tree on the watch's own thread (H1), so a tree too big for inotify
+                // is told here, later; it waits for the interface thread, which a message wakes
+                #[cfg(not(windows))]
+                {
+                    if let Some(e) = &c.error {
+                        TREE_ERRORS.lock().unwrap().push(e.clone());
+                    }
+                }
+                send(c.paths, c.rescan)
+            }) {
                 Ok(t) => watches.push(Watch { _dir: None, _tree: Some(t) }),
                 Err(e) => log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display()),
             }
@@ -187,7 +197,25 @@ pub fn sync(cx: &mut App) {
     });
 }
 
+/// Linux: errors of tree watches, from their own threads, until [`on_msg`] shows them.
+#[cfg(not(windows))]
+static TREE_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 fn on_msg(msg: Msg, cx: &mut App) {
+    // once per message and session, in the Status Center (M6: it only went to the log)
+    #[cfg(not(windows))]
+    {
+        static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let errors = std::mem::take(&mut *TREE_ERRORS.lock().unwrap());
+        for e in errors {
+            log::warn!("organizer: {e}");
+            if TOLD.lock().unwrap().contains(&e) {
+                continue;
+            }
+            TOLD.lock().unwrap().push(e.clone());
+            crate::status_center::start(cx, t!("Dosya düzenleyici").to_string(), move |_| anyhow::bail!("{e}"));
+        }
+    }
     if !cx.has_global::<Auto>() {
         return;
     }
