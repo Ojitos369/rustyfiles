@@ -839,6 +839,10 @@ pub mod network {
         pub remark: String,
         pub printer: bool,
     }
+    /// An address GVfs mounts (sftp, smb, mtp, dav, nfs, ftp...): the address bar mounts it and goes to the folder it is at.
+    pub fn is_gio_address(p: &Path) -> bool { crate::gio::is_gio_address(p) }
+    /// Mounts `address` through `gio mount` and returns the folder it is at, `/run/user/<uid>/gvfs/<mount>/...` (FUSE).
+    pub fn mount_address(address: &str) -> anyhow::Result<std::path::PathBuf> { crate::gio::mount(address) }
     pub fn server_root(_p: &Path) -> Option<String> { None }
     pub fn shares(_server: &str) -> std::io::Result<Vec<Share>> { Ok(Vec::new()) }
     /// The link toward the outside and its rate in Mbit/s, as on Windows: the interface of the default route
@@ -2004,8 +2008,9 @@ pub mod sftp {
 
     pub fn set_password(_target: &str, _password: String) {}
     pub fn trust(_target: &str, _fingerprint: &str) -> std::io::Result<()> { Ok(()) }
-    /// Mounts the address through GVfs (`gio mount`; keys and ssh-agent work, a password prompt does not) and lists its folder;
-    /// the entries carry the folder's FUSE paths, so opening one goes on as for any local path.
+    /// Mounts the address through GVfs (`gio mount`; keys and ssh-agent work, a password prompt does not) and lists its folder.
+    /// The entries carry only names. The app does not list an address this way: `folder_view` mounts it with
+    /// `network::mount_address` and goes to the FUSE folder, so that opening one of its files goes on as for any local path.
     pub fn list(url: &str) -> std::io::Result<Vec<rf_core::Entry>> {
         crate::gio::list_uri(url).map_err(|e| std::io::Error::other(e.to_string()))
     }

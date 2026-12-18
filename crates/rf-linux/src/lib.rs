@@ -20,6 +20,7 @@ pub mod platform;
 mod stubs;
 mod thumbnails;
 mod uris;
+pub use uris::file_uri_arg;
 
 pub use platform::*;
 pub use stubs::*;
