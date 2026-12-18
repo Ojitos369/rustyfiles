@@ -54,7 +54,8 @@ impl Volume {
 const SYSTEM_MOUNTS: &[&str] = &["/boot", "/boot/efi", "/efi", "/home", "/var", "/usr", "/tmp", "/srv", "/opt", "/root", "/nix", "/gnu", "/recovery"];
 /// File systems that are not for files (or are only the container of one).
 const NOT_FILES: &[&str] = &["swap", "crypto_LUKS", "LVM2_member", "linux_raid_member", "zfs_member", "bcache", "ddf_raid_member", "isw_raid_member", "BitLocker"];
-const NETWORK_FS: &[&str] = &["nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone", "davfs", "fuse.davfs2", "9p", "virtiofs", "afpfs", "fuse.s3fs"];
+/// File systems on another machine (also what the search never walks into: their reads can block for minutes).
+pub(crate) const NETWORK_FS: &[&str] = &["nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone", "davfs", "fuse.davfs2", "9p", "virtiofs", "afpfs", "fuse.s3fs", "ceph", "fuse.ceph", "glusterfs", "fuse.glusterfs", "afs", "lustre"];
 /// The EFI system partition and Microsoft's reserved one, by GPT type.
 const HIDDEN_PART_TYPES: &[&str] = &["c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "e3c9e316-0b5c-4db8-817d-f92df00215ae", "de94bba4-06d1-4d40-a16a-bfd50179d6ac", "21686148-6449-6e6f-744e-656564454649"];
 
