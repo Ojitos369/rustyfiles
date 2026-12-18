@@ -748,11 +748,99 @@ pub mod dialogs {
     fn filters_are_written_the_zenity_way() {
         assert_eq!(zenity_filters(&[("Pictures", "*.png;*.jpg")]), vec!["--file-filter=Pictures | *.png *.jpg".to_string()]);
     }
-    pub fn starts_with_windows() -> bool { false }
-    pub fn starts_with_windows_as(_name: &str) -> bool { false }
-    pub fn set_start_with_windows(_exe: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
+    // Start at sign-in is XDG Autostart (hallazgo 20): a desktop entry in `$XDG_CONFIG_HOME/autostart`, which the session reads
+    // at login. The switch shows the file's state, not a stored flag. The app starts with a window (no `--background`: Linux has
+    // no tray yet to open a windowless one from).
+    const AUTOSTART_NAME: &str = "rustyfiles";
+
+    /// The autostart file of `name` under the config folder `config`.
+    fn autostart_file(config: &Path, name: &str) -> PathBuf {
+        config.join("autostart").join(format!("{}.desktop", name.to_ascii_lowercase()))
+    }
+
+    /// The entry: `Hidden` and `X-GNOME-Autostart-enabled` say it is on (a desktop's own switch can turn either one off).
+    fn autostart_text(name: &str, exe: &Path, args: &[&str]) -> String {
+        let mut exec = crate::default_fm::exec_quote(&exe.to_string_lossy());
+        for a in args {
+            exec.push(' ');
+            exec.push_str(&crate::default_fm::exec_quote(a));
+        }
+        format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\nIcon=rustyfiles\nTerminal=false\nHidden=false\nX-GNOME-Autostart-enabled=true\n")
+    }
+
+    /// Whether `text` starts the program at sign-in: not `Hidden`, not `X-GNOME-Autostart-enabled=false`.
+    fn autostart_text_enabled(text: &str) -> bool {
+        let value = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key)?.trim_start().strip_prefix('=').map(|v| v.trim().to_ascii_lowercase()));
+        value("Hidden").as_deref() != Some("true") && value("X-GNOME-Autostart-enabled").as_deref() != Some("false")
+    }
+
+    fn autostart_enabled_in(config: &Path, name: &str) -> bool {
+        std::fs::read_to_string(autostart_file(config, name)).is_ok_and(|t| autostart_text_enabled(&t))
+    }
+
+    fn set_autostart_in(config: &Path, name: &str, exe: &Path, args: &[&str], on: bool) -> anyhow::Result<()> {
+        let file = autostart_file(config, name);
+        if !on {
+            return match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::anyhow!("{}: {e}", file.display())),
+                _ => Ok(()),
+            };
+        }
+        let dir = file.parent().ok_or_else(|| anyhow::anyhow!("no autostart folder"))?;
+        std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+        // written beside the file and renamed over it, so a session starting at that moment reads the old entry or the new one
+        let tmp = dir.join(format!(".{name}.desktop.tmp"));
+        std::fs::write(&tmp, autostart_text(name, exe, args)).map_err(|e| anyhow::anyhow!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &file).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::anyhow!("{}: {e}", file.display())
+        })
+    }
+
+    pub fn starts_with_windows() -> bool { starts_with_windows_as(AUTOSTART_NAME) }
+    pub fn starts_with_windows_as(name: &str) -> bool { dirs::config_dir().is_some_and(|c| autostart_enabled_in(&c, name)) }
+    pub fn set_start_with_windows(exe: &Path, on: bool) -> anyhow::Result<()> { set_start_with_windows_as(AUTOSTART_NAME, exe, &[], on) }
     pub fn set_sign_in_task(_exe: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
-    pub fn set_start_with_windows_as(_name: &str, _exe: &Path, _args: &[&str], _on: bool) -> anyhow::Result<()> { Ok(()) }
+    pub fn set_start_with_windows_as(name: &str, exe: &Path, args: &[&str], on: bool) -> anyhow::Result<()> {
+        let config = dirs::config_dir().ok_or_else(|| anyhow::anyhow!("no config folder"))?;
+        set_autostart_in(&config, name, exe, args, on)
+    }
+
+    #[cfg(test)]
+    mod autostart_tests {
+        use super::*;
+
+        #[test]
+        fn autostart_is_a_desktop_entry_that_the_switch_reads_back() {
+            let home = std::env::temp_dir().join(format!("rf-autostart-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            let config = home.join(".config");
+            let exe = Path::new("/opt/my apps/$rusty\"files");
+            assert!(!autostart_enabled_in(&config, "rustyfiles"));
+            set_autostart_in(&config, "rustyfiles", exe, &[], true).unwrap();
+            let file = config.join("autostart/rustyfiles.desktop");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains("Exec=\"/opt/my apps/\\\\$rusty\\\\\"files\"\n"), "{text}");
+            assert!(text.contains("X-GNOME-Autostart-enabled=true"));
+            assert!(autostart_enabled_in(&config, "rustyfiles"));
+            // the desktop's own switch turns it off by Hidden, or by the GNOME key: the box follows
+            std::fs::write(&file, text.replace("Hidden=false", "Hidden=true")).unwrap();
+            assert!(!autostart_enabled_in(&config, "rustyfiles"));
+            std::fs::write(&file, text.replace("enabled=true", "enabled=false")).unwrap();
+            assert!(!autostart_enabled_in(&config, "rustyfiles"));
+            // rewriting turns it on again, and off removes the file; off twice is no error
+            set_autostart_in(&config, "rustyfiles", exe, &["--x"], true).unwrap();
+            assert!(autostart_enabled_in(&config, "rustyfiles"));
+            assert!(std::fs::read_to_string(&file).unwrap().contains("\" \"--x\"\n"));
+            set_autostart_in(&config, "rustyfiles", exe, &[], false).unwrap();
+            assert!(!file.exists());
+            set_autostart_in(&config, "rustyfiles", exe, &[], false).unwrap();
+            // a config folder that cannot be made is an error the caller shows
+            std::fs::write(home.join("blocker"), "").unwrap();
+            assert!(set_autostart_in(&home.join("blocker"), "rustyfiles", exe, &[], true).is_err());
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
 }
 
 pub mod diskusage {
@@ -1130,7 +1218,11 @@ pub mod fileactions {
             matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "woff" | "woff2")
         })
     }
-    pub fn is_runnable(_p: &Path) -> bool { false }
+    /// A program that can be run as administrator: a regular file with an execute bit, and only where pkexec is there.
+    pub fn is_runnable(p: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) && crate::shell::admin_available()
+    }
     pub fn is_msi(_p: &Path) -> bool { false }
     pub fn is_disk_image(p: &Path) -> bool {
         p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("iso"))
@@ -4440,7 +4532,12 @@ pub mod shell {
     pub fn notify_updated(_dir: &Path) {}
     pub fn note_recent(_path: &Path) {}
     pub fn records_recent(_path: &Path) -> bool { false }
-    pub fn set_terminal(_program: &str, _profile: &str) {}
+    /// The terminal the setting names (hallazgo 19); "" is "Automatic": `$TERMINAL`, then the first installed of [`TERMINALS`].
+    static CHOSEN_TERMINAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    pub fn set_terminal(program: &str, _profile: &str) {
+        *CHOSEN_TERMINAL.lock().unwrap_or_else(|e| e.into_inner()) = program.trim().to_string();
+    }
+    pub fn chosen_terminal() -> String { CHOSEN_TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone() }
     pub fn is_windows_terminal(_program: &str) -> bool { false }
     pub fn open(path: &Path) -> anyhow::Result<()> { crate::open::open(path) }
     pub fn open_with(path: &Path) -> anyhow::Result<()> { crate::open::open_with(path) }
@@ -4453,7 +4550,7 @@ pub mod shell {
     }
     /// The terminal programs tried when `$TERMINAL` names none, in the order they are preferred: the desktop's own first,
     /// then the common ones.
-    const TERMINALS: &[&str] = &["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "xterm"];
+    pub const TERMINALS: &[&str] = &["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "tilix", "xterm"];
 
     /// The terminal to start: `$TERMINAL` when it is set and installed (the user's own choice), else the first of
     /// [`TERMINALS`] that is. `installed` says whether a program is there (the tests give their own answer).
@@ -4473,7 +4570,7 @@ pub mod shell {
     pub fn terminal_args(program: &str, dir: &Path) -> Vec<String> {
         let d = dir.to_string_lossy().into_owned();
         match Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program) {
-            "gnome-terminal" | "xfce4-terminal" => vec!["--working-directory".into(), d],
+            "gnome-terminal" | "xfce4-terminal" | "tilix" => vec!["--working-directory".into(), d],
             "konsole" => vec!["--workdir".into(), d],
             "wezterm" => vec!["start".into(), "--cwd".into(), d],
             "kitty" => vec!["--directory".into(), d],
@@ -4483,10 +4580,28 @@ pub mod shell {
         }
     }
 
+    fn program_installed(p: &str) -> bool {
+        if p.contains('/') { Path::new(p).is_file() } else { crate::on_path(p) }
+    }
+
+    /// The terminals of [`TERMINALS`] that are in `$PATH`, for the choice in Settings.
+    pub fn installed_terminals() -> Vec<String> {
+        TERMINALS.iter().filter(|t| program_installed(t)).map(|t| t.to_string()).collect()
+    }
+
+    /// The terminal program to start for `chosen` (the setting) and `env` (`$TERMINAL`): the setting wins when it is installed,
+    /// else `$TERMINAL`, else the first installed one.
+    fn terminal_to_start(chosen: &str, env: Option<&str>, installed: &dyn Fn(&str) -> bool) -> Option<String> {
+        let chosen = chosen.trim();
+        if !chosen.is_empty() && installed(chosen) {
+            return Some(chosen.to_string());
+        }
+        terminal_program(env, installed)
+    }
+
     pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
-        let wanted = std::env::var("TERMINAL").ok();
-        let installed = |p: &str| if p.contains('/') { Path::new(p).is_file() } else { crate::on_path(p) };
-        let program = terminal_program(wanted.as_deref(), &installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
+        let env = std::env::var("TERMINAL").ok();
+        let program = terminal_to_start(&chosen_terminal(), env.as_deref(), &program_installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
         let mut child = std::process::Command::new(&program)
             .args(terminal_args(&program, dir))
             .current_dir(dir)
@@ -4501,8 +4616,65 @@ pub mod shell {
         });
         Ok(())
     }
-    pub fn open_terminal_admin(_dir: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_terminal_admin not implemented on Linux yet")
+
+    // Administrator rights on Linux are polkit's pkexec (hallazgo 18): there is no "runas" verb. The actions are offered only
+    // where it is installed.
+    pub fn admin_available() -> bool { crate::on_path("pkexec") }
+
+    /// The command line that runs `argv` as root in `dir` through pkexec. pkexec cleans the environment and starts in the root's
+    /// home, so the display variables go in again by `env` and the folder by a shell that changes to it and then becomes `argv`.
+    fn pkexec_argv(dir: &Path, argv: &[String], env: &[(String, String)]) -> Vec<String> {
+        let mut out = vec!["pkexec".to_string(), "env".to_string()];
+        out.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+        out.extend(["sh".to_string(), "-c".into(), "cd \"$1\" || exit 1; shift; exec \"$@\"".into(), "sh".into(), dir.to_string_lossy().into_owned()]);
+        out.extend(argv.iter().cloned());
+        out
+    }
+
+    /// Runs `argv` as root in `dir` and waits for it to end. A refused or cancelled password is not an error (pkexec exits 126
+    /// when the dialog was dismissed); pkexec's own failure (127: not authorized, or no agent to ask) is, with what it said.
+    fn run_elevated(dir: &Path, argv: &[String]) -> anyhow::Result<()> {
+        use std::process::Stdio;
+        anyhow::ensure!(admin_available(), "pkexec (polkit) is not installed");
+        let env: Vec<(String, String)> = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+            .collect();
+        let line = pkexec_argv(dir, argv, &env);
+        // the root program inherits the log file: its own output must not need a pipe that someone reads
+        let log = std::env::temp_dir().join(format!("rustyfiles-pkexec-{}-{}.log", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+        let file = std::fs::File::create(&log)?;
+        let status = std::process::Command::new(&line[0]).args(&line[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(file).status();
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        let status = status.map_err(|e| anyhow::anyhow!("pkexec: {e}"))?;
+        match status.code() {
+            Some(127) => anyhow::bail!("{}", if said.trim().is_empty() { "pkexec: not authorized".to_string() } else { said.trim().to_string() }),
+            _ => Ok(()),
+        }
+    }
+
+    /// "Open in Terminal as administrator": the terminal of [`open_terminal`] as root, in `dir`. Waits for the terminal to be
+    /// closed, so the caller runs it on a thread of its own.
+    pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
+        let env = std::env::var("TERMINAL").ok();
+        let program = terminal_to_start(&chosen_terminal(), env.as_deref(), &program_installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
+        let program = if program.contains('/') { program } else { which(&program).unwrap_or(program) };
+        let mut argv = vec![program.clone()];
+        argv.extend(terminal_args(&program, dir));
+        run_elevated(dir, &argv)
+    }
+
+    /// Runs the program `path` as root (the menu's "Run as administrator"); waits for it to end.
+    pub fn run_as_admin(path: &Path) -> anyhow::Result<()> {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let path = std::fs::canonicalize(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        run_elevated(dir, &[path.to_string_lossy().into_owned()])
+    }
+
+    /// The full path of `program` in `$PATH` (root's own `$PATH` may not have the user's folders).
+    fn which(program: &str) -> Option<String> {
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(program)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
     }
     pub fn resolve_shell_path(_s: &str) -> Option<PathBuf> { None }
     pub fn is_inalterm(_program: &str) -> bool { false }
@@ -4531,6 +4703,28 @@ pub mod shell {
             // the desktop's own comes before the rest of the list
             assert_eq!(terminal_program(None, &|p| p == "xterm" || p == "x-terminal-emulator").as_deref(), Some("x-terminal-emulator"));
             assert_eq!(terminal_program(Some("konsole"), &|_| false), None);
+        }
+
+        #[test]
+        fn the_setting_governs_the_terminal() {
+            let there = |p: &str| ["my-term", "kitty", "xterm", "tilix"].contains(&p);
+            // the chosen one, installed: wins over $TERMINAL
+            assert_eq!(terminal_to_start("kitty", Some("my-term"), &there).as_deref(), Some("kitty"));
+            // "Automatic": $TERMINAL, then the list
+            assert_eq!(terminal_to_start("", Some("my-term"), &there).as_deref(), Some("my-term"));
+            assert_eq!(terminal_to_start("  ", None, &there).as_deref(), Some("kitty"));
+            // a chosen one that is gone (or Windows' "pwsh.exe" from an imported file) falls back
+            assert_eq!(terminal_to_start("pwsh.exe", Some("my-term"), &there).as_deref(), Some("my-term"));
+            assert_eq!(terminal_to_start("konsole", None, &|_| false), None);
+            assert_eq!(terminal_args("tilix", Path::new("/x")), ["--working-directory", "/x"]);
+            assert_eq!(terminal_args("kitty", Path::new("/x")), ["--directory", "/x"]);
+        }
+
+        #[test]
+        fn pkexec_gets_the_display_the_folder_and_the_program() {
+            let line = pkexec_argv(Path::new("/tmp/a b"), &["/usr/bin/konsole".into(), "--workdir".into(), "/tmp/a b".into()], &[("DISPLAY".into(), ":0".into())]);
+            assert_eq!(&line[..4], ["pkexec", "env", "DISPLAY=:0", "sh"]);
+            assert_eq!(&line[4..], ["-c", "cd \"$1\" || exit 1; shift; exec \"$@\"", "sh", "/tmp/a b", "/usr/bin/konsole", "--workdir", "/tmp/a b"]);
         }
 
         #[test]
