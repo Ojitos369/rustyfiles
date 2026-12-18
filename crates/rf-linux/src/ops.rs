@@ -936,9 +936,18 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     let (items, bytes) = run.totals();
     tracker.bytes.set(run.done_bytes, bytes);
     (tracker.on_progress)(items, run.done_items.min(items), None);
-    if !run.errors.is_empty() || !run.notes.is_empty() {
-        let all: Vec<&str> = run.errors.iter().chain(&run.notes).map(String::as_str).collect();
-        anyhow::bail!("{} item(s) failed:\n{}", all.len(), all.join("\n"));
+    // A warning (a source kept because it changed) is not a failure: the rest went as asked, and
+    // its Undo record already holds only what arrived whole. The app has no warning state, so it
+    // still ends as an error, but one that says nothing was lost (review v3, point 8).
+    if !run.errors.is_empty() {
+        let mut text = format!("{} item(s) failed:\n{}", run.errors.len(), run.errors.join("\n"));
+        if !run.notes.is_empty() {
+            text += &format!("\nWarnings:\n{}", run.notes.join("\n"));
+        }
+        anyhow::bail!(text);
+    }
+    if !run.notes.is_empty() {
+        anyhow::bail!("Done, with {} warning(s); nothing was lost:\n{}", run.notes.len(), run.notes.join("\n"));
     }
     Ok(true)
 }
@@ -1855,6 +1864,35 @@ mod tests {
         let t = tracker();
         assert!(transfer(Transfer::Move, &[m.join("src/x")], &m.join("to"), &t).unwrap());
         assert_eq!(*t.results.lock().unwrap(), vec![(m.join("src/x/s"), m.join("to/x/s"))]);
+    }
+
+
+    /// Review v3, point 8 (and H1 end to end): a source kept because it changed after its copy is
+    /// a warning that says nothing was lost; the rest of the move is done, and Undo holds only that.
+    #[test]
+    fn a_source_kept_because_it_changed_is_a_warning() {
+        let d = scratch("warn-only");
+        std::fs::create_dir_all(d.join("src/x")).unwrap();
+        std::fs::write(d.join("src/x/f"), b"1").unwrap();
+        std::fs::write(d.join("src/x/g"), b"2").unwrap();
+        // a folder onto a folder: merged by the copy, then the sources removed, on one file system too
+        std::fs::create_dir_all(d.join("to/x")).unwrap();
+        let f = d.join("src/x/f");
+        // `step` reports each item right after its copy: the file is edited then, before the removal
+        let t = Tracker::new(
+            Box::new(move |_, _, name| {
+                if name.as_deref() == Some("f") {
+                    std::fs::write(&f, b"edited").unwrap();
+                }
+            }),
+            Arc::new(Default::default()),
+        );
+        let err = transfer(Transfer::Move, &[d.join("src/x")], &d.join("to"), &t).unwrap_err().to_string();
+        assert!(err.starts_with("Done, with 2 warning(s); nothing was lost") && err.contains("changed after it was copied"), "{err}");
+        assert_eq!(std::fs::read(d.join("src/x/f")).unwrap(), b"edited");
+        assert!(!d.join("src/x/g").exists());
+        assert_eq!(std::fs::read(d.join("to/x/g")).unwrap(), b"2");
+        assert_eq!(*t.results.lock().unwrap(), vec![(d.join("src/x/g"), d.join("to/x/g"))]);
     }
 
 }
