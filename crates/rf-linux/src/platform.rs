@@ -1218,10 +1218,17 @@ pub mod fileactions {
             matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "woff" | "woff2")
         })
     }
-    /// A program that can be run as administrator: a regular file with an execute bit, and only where pkexec is there.
+    /// A program that can be run as administrator: a regular file with an execute bit that is an ELF binary or a script, and only
+    /// where pkexec is there.
     pub fn is_runnable(p: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) && crate::shell::admin_available()
+        use std::io::Read;
+        // (every file on a FAT, exFAT or NTFS volume has its execute bits: a program is an ELF binary or a script with a `#!` line)
+        let program = || {
+            let mut head = [0u8; 4];
+            std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && (head == *b"\x7fELF" || head[..2] == *b"#!")
+        };
+        crate::shell::admin_available() && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) && program()
     }
     pub fn is_msi(_p: &Path) -> bool { false }
     pub fn is_disk_image(p: &Path) -> bool {
@@ -4633,12 +4640,38 @@ pub mod shell {
         TERMINALS.iter().find(|t| installed(t)).map(|t| t.to_string())
     }
 
+    /// The terminal a program really is: its file name, and for the `x-terminal-emulator` alternative (a link to whichever terminal the
+    /// desktop picked, sometimes through a `.wrapper` script) the name of what it points to.
+    fn terminal_kind(program: &str) -> String {
+        let name = |p: &str| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string();
+        let mut kind = name(program);
+        if kind == "x-terminal-emulator" {
+            let found = if program.contains('/') { Some(program.to_string()) } else { which(program) };
+            if let Some(real) = found.and_then(|f| std::fs::canonicalize(f).ok()) {
+                kind = name(&real.to_string_lossy());
+            }
+        }
+        kind.trim_end_matches(".wrapper").to_string()
+    }
+
+    /// The argument that makes a terminal run the command after it instead of a shell. None: the rest of the line is the command
+    /// (kitty, foot).
+    fn terminal_exec_flag(program: &str) -> Vec<String> {
+        match terminal_kind(program).as_str() {
+            "gnome-terminal" => vec!["--".into()],
+            "xfce4-terminal" => vec!["-x".into()],
+            "wezterm" => vec!["--".into()],
+            "kitty" | "foot" => vec![],
+            _ => vec!["-e".into()],
+        }
+    }
+
     /// How a terminal is told to open in `dir`: the arguments that name the folder, for the ones that do not keep the
     /// working directory they are started in (a running GNOME Terminal or Konsole reuses its own window and ignores it).
     /// A program we know nothing special about gets none: it is started in the folder and opens there.
     pub fn terminal_args(program: &str, dir: &Path) -> Vec<String> {
         let d = dir.to_string_lossy().into_owned();
-        match Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program) {
+        match terminal_kind(program).as_str() {
             "gnome-terminal" | "xfce4-terminal" | "tilix" => vec!["--working-directory".into(), d],
             "konsole" => vec!["--workdir".into(), d],
             "wezterm" => vec!["start".into(), "--cwd".into(), d],
@@ -4688,7 +4721,11 @@ pub mod shell {
 
     // Administrator rights on Linux are polkit's pkexec (hallazgo 18): there is no "runas" verb. The actions are offered only
     // where it is installed.
-    pub fn admin_available() -> bool { crate::on_path("pkexec") }
+    pub fn admin_available() -> bool {
+        // (asked once: the menus ask it every time one is drawn)
+        static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *THERE.get_or_init(|| crate::on_path("pkexec"))
+    }
 
     /// The command line that runs `argv` as root in `dir` through pkexec. pkexec cleans the environment and starts in the root's
     /// home, so the display variables go in again by `env` and the folder by a shell that changes to it and then becomes `argv`.
@@ -4700,8 +4737,9 @@ pub mod shell {
         out
     }
 
-    /// Runs `argv` as root in `dir` and waits for it to end. A refused or cancelled password is not an error (pkexec exits 126
-    /// when the dialog was dismissed); pkexec's own failure (127: not authorized, or no agent to ask) is, with what it said.
+    /// Runs `argv` as root in `dir` and waits for it to end. A cancelled password is not an error (pkexec exits 126 when the dialog
+    /// was dismissed); pkexec's own failure (127: not authorized, or no agent to ask) is, and so is a program that failed with a
+    /// message, both with what was said.
     fn run_elevated(dir: &Path, argv: &[String]) -> anyhow::Result<()> {
         use std::process::Stdio;
         anyhow::ensure!(admin_available(), "pkexec (polkit) is not installed");
@@ -4712,26 +4750,53 @@ pub mod shell {
         let line = pkexec_argv(dir, argv, &env);
         // the root program inherits the log file: its own output must not need a pipe that someone reads
         let log = std::env::temp_dir().join(format!("rustyfiles-pkexec-{}-{}.log", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
-        let file = std::fs::File::create(&log)?;
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&log)?;
         let status = std::process::Command::new(&line[0]).args(&line[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(file).status();
         let said = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&log);
         let status = status.map_err(|e| anyhow::anyhow!("pkexec: {e}"))?;
         match status.code() {
             Some(127) => anyhow::bail!("{}", if said.trim().is_empty() { "pkexec: not authorized".to_string() } else { said.trim().to_string() }),
+            // the program's own failure, when it said why (126: the password dialog was dismissed, which is no error)
+            Some(c) if c != 0 && c != 126 && !said.trim().is_empty() => anyhow::bail!("{}", said.trim()),
             _ => Ok(()),
         }
     }
 
-    /// "Open in Terminal as administrator": the terminal of [`open_terminal`] as root, in `dir`. Waits for the terminal to be
-    /// closed, so the caller runs it on a thread of its own.
+    /// What runs inside the terminal of "as administrator": pkexec starts a root shell in the folder. The terminal itself is the
+    /// user's, not root's (a root terminal cannot reach the user's session bus, and GNOME Terminal or Tilix would hand the window to
+    /// the user's own server and open a shell that is not root). When pkexec is dismissed (126) or refused (127), the terminal says so
+    /// and waits, instead of closing under the message.
+    const ADMIN_SCRIPT: &str = "pkexec sh -c 'cd \"$1\" && exec \"${SHELL:-/bin/sh}\"' sh \"$1\"; rc=$?; if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then printf '\\npkexec: %s (%s)\\n' 'no administrator shell was started' \"$rc\"; printf 'Enter to close '; read -r _; fi";
+
+    /// The line that starts `terminal` with the root shell of [`ADMIN_SCRIPT`] in `dir`.
+    fn admin_terminal_argv(program: &str, dir: &Path) -> Vec<String> {
+        let mut argv = vec![program.to_string()];
+        argv.extend(terminal_args(program, dir));
+        argv.extend(terminal_exec_flag(program));
+        argv.extend(["sh".into(), "-c".into(), ADMIN_SCRIPT.into(), "sh".into(), dir.to_string_lossy().into_owned()]);
+        argv
+    }
+
+    /// "Open in Terminal as administrator": the user's terminal, in `dir`, with a root shell (pkexec) in it. A terminal that cannot
+    /// start is an error the caller shows; a refused password is shown by the terminal itself.
     pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(admin_available(), "pkexec (polkit) is not installed");
         let env = std::env::var("TERMINAL").ok();
         let program = terminal_to_start(&chosen_terminal(), env.as_deref(), &program_installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
-        let program = if program.contains('/') { program } else { which(&program).unwrap_or(program) };
-        let mut argv = vec![program.clone()];
-        argv.extend(terminal_args(&program, dir));
-        run_elevated(dir, &argv)
+        let argv = admin_terminal_argv(&program, dir);
+        let mut child = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("{program}: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     /// Runs the program `path` as root (the menu's "Run as administrator"); waits for it to end.
@@ -4787,6 +4852,35 @@ pub mod shell {
             assert_eq!(terminal_to_start("konsole", None, &|_| false), None);
             assert_eq!(terminal_args("tilix", Path::new("/x")), ["--working-directory", "/x"]);
             assert_eq!(terminal_args("kitty", Path::new("/x")), ["--directory", "/x"]);
+        }
+
+        #[test]
+        fn the_administrator_terminal_is_the_users_with_a_root_shell_inside() {
+            let a = admin_terminal_argv("gnome-terminal", Path::new("/tmp/a b"));
+            assert_eq!(&a[..4], ["gnome-terminal", "--working-directory", "/tmp/a b", "--"]);
+            assert_eq!(&a[4..6], ["sh", "-c"]);
+            assert!(a[6].starts_with("pkexec sh -c "), "{}", a[6]);
+            assert_eq!(&a[7..], ["sh", "/tmp/a b"]);
+            assert_eq!(&admin_terminal_argv("xfce4-terminal", Path::new("/x"))[..4], ["xfce4-terminal", "--working-directory", "/x", "-x"]);
+            assert_eq!(&admin_terminal_argv("konsole", Path::new("/x"))[..4], ["konsole", "--workdir", "/x", "-e"]);
+            assert_eq!(&admin_terminal_argv("wezterm", Path::new("/x"))[..5], ["wezterm", "start", "--cwd", "/x", "--"]);
+            // kitty and foot take the command as the rest of the line
+            assert_eq!(&admin_terminal_argv("kitty", Path::new("/x"))[..4], ["kitty", "--directory", "/x", "sh"]);
+            // the script is valid shell
+            let ok = std::process::Command::new("sh").args(["-n", "-c", ADMIN_SCRIPT]).status().unwrap();
+            assert!(ok.success());
+        }
+
+        #[test]
+        fn x_terminal_emulator_is_the_terminal_it_points_to() {
+            let d = scratch("xte");
+            let real = d.join("gnome-terminal.wrapper");
+            std::fs::write(&real, "").unwrap();
+            let link = d.join("x-terminal-emulator");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(terminal_kind(&link.to_string_lossy()), "gnome-terminal");
+            assert_eq!(terminal_args(&link.to_string_lossy(), Path::new("/x")), ["--working-directory", "/x"]);
+            assert_eq!(terminal_kind("/usr/bin/konsole"), "konsole");
         }
 
         #[test]

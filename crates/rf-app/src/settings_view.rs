@@ -924,8 +924,35 @@ pub(crate) fn shell(p: &Palette) -> Div {
     v_flex().w_full().rounded(theme::RADIUS).bg(p.hover).border_1().border_color(p.border)
 }
 
+/// Settings that are Windows' own (its classic menu, its icons, its Explorer look, its search index, NTFS's fast Recycle Bin): their
+/// Turkish source titles.
+const WINDOWS_ONLY: &[&str] = &[
+    "Menülerde Windows simgeleri",
+    "Aynı komut iki menüde de varsa klasik olanı göster",
+    "Programların komutları",
+    "Her zaman klasik Windows menüsü",
+    "Shift+sağ tık Windows'un klasik menüsünü açsın",
+    "Kenar çubuğunda ve sekmelerde Windows simgeleri",
+    "Windows simgeleri",
+    "Yüklenirken Windows simgeleri",
+    "Windows Dosya Gezgini görünümü",
+    "Aramada Windows dizinini kullan",
+    "Hızlı Geri Dönüşüm Kutusu",
+    "HyperGlass ayarları",
+    "WSL'e kopyalarken indirme işaretini bırakma",
+];
+
+fn windows_only(title: &str) -> bool {
+    WINDOWS_ONLY.iter().any(|k| *k == title || crate::i18n::t(k) == title)
+}
+
 /// One setting row.
 pub(crate) fn card(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
+    // (a setting that only does something on Windows is not shown, nor found by the search, on Linux: hallazgo 21. Out of the flow,
+    // so that the page's gap does not leave a hole where it was)
+    if !cfg!(windows) && windows_only(title) {
+        return div().absolute().into_any_element();
+    }
     shell(p)
         .child(card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control)))
         .into_any_element()
@@ -2780,6 +2807,8 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
             (BackdropPref::Glass, "HyperGlass".into()),
         ]
     };
+    // (HyperGlass bends and frosts the screen behind a Windows window through its compositor: no such thing on Linux)
+    let choices: Vec<_> = choices.into_iter().filter(|(b, _)| cfg!(windows) || *b != BackdropPref::Glass).collect();
     let control = dropdown("backdrop", p, s.backdrop_in_use(), choices, |s, v| s.backdrop = v);
     let mut notes: Vec<String> = Vec::new();
     if !crate::settings::materials_available() && s.backdrop_in_use() != BackdropPref::Solid {
@@ -3669,7 +3698,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )));
     }
     // HyperGlass look, right under the backdrop card (index 3) while Glass is the material
-    if s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() {
+    if cfg!(windows) && (s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced()) {
         v.insert(3, (ag(AppearanceGroup::Theme), hyperglass_card(p, s, cx)));
     }
     // tint swatches

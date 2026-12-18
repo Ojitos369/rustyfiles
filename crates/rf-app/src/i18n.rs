@@ -342,11 +342,37 @@ pub fn key_id(key: &str) -> u32 {
 
 /// Looks `key` up in the active non-Turkish language (None when missing).
 fn lookup(key: &str) -> Option<&'static str> {
+    #[cfg(not(windows))]
+    if let Some(s) = linux_words(key) {
+        return Some(s);
+    }
     match active() {
         Lang::Tr | Lang::System => None,
         Lang::En => EN.get(key).copied(),
         Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(key)).copied()).or_else(|| EN.get(key).copied()),
     }
+}
+
+/// What Linux calls things the tables name after Windows (hallazgo 21): the Recycle Bin is the Trash ("Papelera" in Spanish), in the
+/// English and Spanish tables; the other languages keep theirs.
+#[cfg(not(windows))]
+fn linux_words(key: &str) -> Option<&'static str> {
+    let lang = active();
+    let es = matches!(lang, Lang::Other(_)) && lang.code().starts_with("es");
+    if !es && !matches!(lang, Lang::En) {
+        return None;
+    }
+    Some(match (key, es) {
+        ("Geri Dönüşüm Kutusu", false) => "Trash",
+        ("Geri Dönüşüm Kutusu", true) => "Papelera",
+        ("Geri Dönüşüm Kutusunu boşalt", false) => "Empty Trash",
+        ("Geri Dönüşüm Kutusunu boşalt", true) => "Vaciar la papelera",
+        ("Geri Dönüşüm Kutusu ayarları", false) => "Trash settings",
+        ("Geri Dönüşüm Kutusu ayarları", true) => "Ajustes de la papelera",
+        ("Silinenleri Geri Dönüşüm Kutusu'na taşı", false) => "Move deleted items to the Trash",
+        ("Silinenleri Geri Dönüşüm Kutusu'na taşı", true) => "Mover lo eliminado a la papelera",
+        _ => return None,
+    })
 }
 
 /// Translates a Turkish literal. Missing entries fall back to English, then to the Turkish text.
