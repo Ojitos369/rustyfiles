@@ -74,6 +74,11 @@ fn spawn<S: Default + 'static>(
     Ok(Watch { stop })
 }
 
+/// A copy's part file (`a.rf-part`) or work item (`.rf-<hex>.part`/`.old`): not a change to show, the rename at the end is.
+fn is_temp_name(name: &str) -> bool {
+    name.ends_with(".rf-part") || crate::ops::is_work_name(name)
+}
+
 pub fn watch(dir: &Path, debounce: Duration, on_change: impl Fn(Burst) + Send + 'static) -> anyhow::Result<Watch> {
     // a folder whose name is not UTF-8 comes as its shown name (the watch failed with ENOENT)
     let dir = &crate::listing::resolve(dir);
