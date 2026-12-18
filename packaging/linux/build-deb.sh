@@ -20,6 +20,7 @@ version=$(printf '%s' "$version" | sed 's/-/~/')
 arch=$(dpkg --print-architecture)
 pkg=$(mktemp -d)
 trap 'rm -rf "$pkg"' EXIT
+chmod 0755 "$pkg" # mktemp -d makes it 0700; dpkg-deb wants 0755 on the package root
 install -d "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/applications" "$pkg/usr/share/icons/hicolor/scalable/apps" "$pkg/usr/share/icons/hicolor/256x256/apps" "$pkg/usr/share/doc/rustyfiles"
 install -m 755 "$bin/rustyfiles" "$pkg/usr/bin/rustyfiles"
 [ -x "$bin/directlook" ] && install -m 755 "$bin/directlook" "$pkg/usr/bin/directlook"
@@ -34,8 +35,8 @@ Section: utils
 Priority: optional
 Architecture: $arch
 Maintainer: rustyfiles <noreply@example.invalid>
-Depends: libc6, libxkbcommon-x11-0, libxkbcommon0, libwayland-client0, libxcb1, libfontconfig1, libssl3 | libssl1.1
-Recommends: udisks2, gvfs, gvfs-backends, gvfs-fuse, poppler-utils, xdg-utils
+Depends: libc6, libxkbcommon-x11-0, libxkbcommon0, libwayland-client0, libxcb1, libfontconfig1
+Recommends: udisks2, libglib2.0-bin, gvfs, gvfs-backends, gvfs-fuse, poppler-utils, xdg-utils
 Suggests: ffmpeg
 Description: Fast file manager
  rustyfiles: a fast, tabbed file manager. Network places (SFTP, SMB, MTP)

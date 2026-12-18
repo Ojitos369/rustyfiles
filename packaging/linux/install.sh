@@ -25,6 +25,10 @@ install -m 644 "$here/rustyfiles.png" "$prefix/share/icons/hicolor/256x256/apps/
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$prefix/share/applications" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" 2>/dev/null || true
 if [ "$default" = 1 ]; then
+  # the handler it replaces is kept, so uninstall.sh can give it back
+  mkdir -p "$prefix/share/rustyfiles"
+  prev=$(xdg-mime query default inode/directory 2>/dev/null || true)
+  [ "$prev" = rustyfiles.desktop ] || printf '%s' "$prev" > "$prefix/share/rustyfiles/previous-folder-handler"
   xdg-mime default rustyfiles.desktop inode/directory
 fi
 echo "installed in $prefix (make sure $prefix/bin is in PATH)"
