@@ -1336,6 +1336,8 @@ enum Msg {
     /// Where new items of the library being listed go (its file, the folder): known once the library is read, which the places do not
     /// do for a sidebar that shows no libraries.
     LibrarySave(PathBuf, PathBuf),
+    /// The address that was asked for is mounted at this folder (Linux, GVfs): the view goes there.
+    Redirect(PathBuf),
     Done(Result<usize, String>),
 }
 
@@ -3695,7 +3697,30 @@ impl FolderView {
         let generation = self.generation;
         let cancel = self.cancel.clone();
         let (tx, mut rx) = mpsc::unbounded::<Msg>();
-        if rf_win::ftp::is_ftp(&path) {
+        #[cfg(target_os = "linux")]
+        let gio_address = rf_win::network::is_gio_address(&path);
+        #[cfg(not(target_os = "linux"))]
+        let gio_address = false;
+        if gio_address {
+            // Linux: sftp://, smb://, mtp://, dav://, nfs://, ftp://... are mounted with `gio mount` (off this thread: it can wait on
+            // a server) and the view goes to the FUSE folder, which is an ordinary path to the rest of the app. A failed mount is the error.
+            #[cfg(target_os = "linux")]
+            {
+                let url = path.to_string_lossy().into_owned();
+                std::thread::Builder::new()
+                    .name("rf-gio-mount".into())
+                    .spawn(move || match rf_win::network::mount_address(&url) {
+                        Ok(dir) => {
+                            let _ = tx.unbounded_send(Msg::Redirect(dir));
+                            let _ = tx.unbounded_send(Msg::Done(Ok(0)));
+                        }
+                        Err(e) => {
+                            let _ = tx.unbounded_send(Msg::Done(Err(format!("{e:#}"))));
+                        }
+                    })
+                    .ok();
+            }
+        } else if rf_win::ftp::is_ftp(&path) {
             let url = path.to_string_lossy().into_owned();
             std::thread::Builder::new()
                 .name("rf-ftp".into())
@@ -4047,6 +4072,12 @@ impl FolderView {
                 Msg::ShellTrail(t) => self.shell_trail = t,
                 Msg::Stage(s) => self.search_stage = Some(s),
                 Msg::LibrarySave(file, dir) => self.library_save = Some((file, dir)),
+                Msg::Redirect(dir) => {
+                    let me = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        let _ = me.update(cx, |v, cx| v.navigate(Location::Path(dir), cx));
+                    });
+                }
                 Msg::Done(r) => {
                     done = true;
                     self.loading = false;
@@ -4255,7 +4286,7 @@ impl FolderView {
                         p.extend(b)
                     }
                 }
-                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) | Msg::LibrarySave(..) => {}
+                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) | Msg::LibrarySave(..) | Msg::Redirect(_) => {}
                 Msg::Done(Err(e)) if e.contains("bulunamadı") => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;

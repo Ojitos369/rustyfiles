@@ -77,6 +77,33 @@ pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
 /// terminology is both archaic and unclear.
 pub(crate) const XINPUT_ALL_DEVICE_GROUPS: xinput::DeviceId = 1;
 
+// rustyfiles: caps on an incoming XDND file list (audit finding 15): 262144 words = 1 MiB, 10 000 paths.
+const XDND_MAX_WORDS: u32 = 256 * 1024;
+const XDND_MAX_PATHS: usize = 10_000;
+
+/// Why a dropped list is not taken (rustyfiles, audit finding 15): longer than XDND_MAX_WORDS, or more than XDND_MAX_PATHS lines.
+fn xdnd_list_refused(bytes_after: u32, value: &[u8]) -> Option<String> {
+    if bytes_after != 0 {
+        return Some(format!("XDND_DATA is larger than {} bytes", XDND_MAX_WORDS * 4));
+    }
+    if str::from_utf8(value).map_or(false, |l| l.lines().count() > XDND_MAX_PATHS) {
+        return Some(format!("XDND_DATA lists more than {XDND_MAX_PATHS} paths"));
+    }
+    None
+}
+
+#[cfg(test)]
+mod xdnd_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_drop_list_over_the_limits_is_refused() {
+        assert!(xdnd_list_refused(1, b"file:///a\n").is_some());
+        let many = "file:///a\n".repeat(XDND_MAX_PATHS + 1);
+        assert!(xdnd_list_refused(0, many.as_bytes()).is_some());
+        assert!(xdnd_list_refused(0, "file:///a\nfile:///b\n".as_bytes()).is_none());
+    }
+}
 const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 
 pub(crate) struct WindowRef {
@@ -996,8 +1023,8 @@ impl X11Client {
             }
             Event::SelectionNotify(event) => {
                 let window = self.get_window(event.requestor)?;
-                let state = self.0.borrow_mut();
-                // rustyfiles: the whole list is read (u32::MAX words: the server hands over what there is). It was 1024 words,
+                let mut state = self.0.borrow_mut();
+                // rustyfiles: the whole list is read, up to XDND_MAX_WORDS (1 MiB). It was 1024 words,
                 // 4096 bytes: a drop of many files brought only the first of them, without a word.
                 let reply = get_reply(
                     || "Failed to get XDND_DATA",
@@ -1007,13 +1034,21 @@ impl X11Client {
                         state.atoms.XDND_DATA,
                         AtomEnum::ANY,
                         0,
-                        u32::MAX,
+                        XDND_MAX_WORDS,
                     ),
                 )
                 .log_err();
                 let Some(reply) = reply else {
                     return Some(());
                 };
+                // rustyfiles: a drop list over 1 MiB is an error, not a cut list nor an unbounded read (audit finding 15).
+                // `retrieved` is set on a refusal too: XdndPosition asks for the list again while it is not, and every mouse move
+                // would read 1 MiB again on this thread and log again.
+                if let Some(why) = xdnd_list_refused(reply.bytes_after, &reply.value) {
+                    log::error!("{why}: drop ignored");
+                    state.xdnd_state.retrieved = true;
+                    return Some(());
+                }
                 if let Ok(file_list) = str::from_utf8(&reply.value) {
                     let paths: SmallVec<[_; 2]> = file_list
                         .lines()

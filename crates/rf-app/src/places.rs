@@ -957,7 +957,11 @@ impl Places {
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };
+            // (Linux: the network places are asked on their own below: a server that does not answer must not hold the pins and drives)
+            #[cfg(not(target_os = "linux"))]
             let network = rf_win::network::network_shortcuts();
+            #[cfg(target_os = "linux")]
+            let network: Vec<(String, PathBuf)> = Vec::new();
             log::debug!("places: pins, drives, libraries and network read in {} ms", t.elapsed().as_millis());
             (pinned, user_folders, drives, libraries, network)
         });
@@ -984,6 +988,8 @@ impl Places {
             log::debug!("places: recent, cloud and WSL read in {} ms", began.elapsed().as_millis());
             r
         });
+        #[cfg(target_os = "linux")]
+        let network_task = cx.background_spawn(async { rf_win::network::network_shortcuts() });
         self._task = Some(cx.spawn(async move |this, cx| {
             let (pinned, user_folders, mut drives, libraries, network) = work.await;
             // the names of the pinned folders and of the folders above them (the breadcrumb of a click on a pin), read off the UI
@@ -1028,7 +1034,12 @@ impl Places {
                 // a drive that is back in the active list (replugged or reconnected) leaves the disconnected rows
                 crate::stopped_drives::retain_present(&p.drives, cx);
                 p.libraries = libraries;
-                p.network = network;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    p.network = network;
+                }
+                #[cfg(target_os = "linux")]
+                let _ = network;
                 p.loaded = true;
                 p.remember_read();
                 cx.notify();
@@ -1049,6 +1060,18 @@ impl Places {
                 p.remember_read();
                 cx.notify();
             });
+            #[cfg(target_os = "linux")]
+            {
+                // the network places come when the servers answer (3 s at most each, asked together)
+                let network = network_task.await;
+                let _ = this.update(cx, |p, cx| {
+                    if p.network != network {
+                        p.network = network;
+                        p.remember_read();
+                        cx.notify();
+                    }
+                });
+            }
             if pin_names.await > 0 {
                 // a pinned folder has a localized name: the views that show it are drawn again
                 let _ = this.update(cx, |_, cx| cx.notify());

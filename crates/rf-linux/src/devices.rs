@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::drives::{Drive, DriveKind};
 
@@ -336,25 +337,95 @@ pub fn eject(letter: char) -> anyhow::Result<()> {
     }
     if v.network {
         let point = v.mount.clone().unwrap_or_default();
-        let ok = Command::new("umount").arg(&point).status().is_ok_and(|s| s.success())
-            || Command::new("fusermount3").arg("-u").arg(&point).status().is_ok_and(|s| s.success());
+        let ok = succeeds_within(Command::new("umount").arg("--").arg(&point), Duration::from_secs(10))
+            || succeeds_within(Command::new("fusermount3").arg("-u").arg("--").arg(&point), Duration::from_secs(10));
         anyhow::ensure!(ok, "could not unmount {}", point.display());
         return Ok(());
     }
     if v.mount.is_some() {
-        udisksctl(&["unmount", "-b", &v.source])?;
+        udisksctl(&["unmount", "-b", &v.source]).map_err(|e| anyhow::anyhow!("could not unmount {}: {e}", v.source))?;
     }
-    // a USB disk is switched off as well (safe to pull out); its other partitions must be unmounted first
-    if v.removable && !v.dev.starts_with("sr") {
-        let others: Vec<Volume> = scan().into_iter().filter(|o| o.disk == v.disk && o.mount.is_some()).collect();
-        for o in others {
-            udisksctl(&["unmount", "-b", &o.source])?;
+    if v.dev.starts_with("sr") {
+        let out = Command::new("eject").arg(&v.source).stdin(Stdio::null()).output().map_err(|e| anyhow::anyhow!("eject: {e} (install eject)"))?;
+        anyhow::ensure!(out.status.success(), "could not eject {}: {}", v.source, String::from_utf8_lossy(&out.stderr).trim());
+    } else if v.removable {
+        // Only the partition asked for is unmounted (audit finding 12): the others may hold files in use. If any is still
+        // mounted the disk is left powered and the user is told which, instead of pulling it from under them.
+        let mut others = still_mounted(&scan(), &v.disk, &v.source);
+        for b in busy_parts(Path::new("/sys/block"), &v.disk, &v.dev, &parse_mountinfo(&read("/proc/self/mountinfo")), &read("/proc/swaps")) {
+            if !others.contains(&b) {
+                others.push(b);
+            }
         }
-        let _ = udisksctl(&["power-off", "-b", &format!("/dev/{}", v.disk)]);
-    } else if v.dev.starts_with("sr") {
-        let _ = Command::new("eject").arg(&v.source).status();
+        anyhow::ensure!(
+            others.is_empty(),
+            "{} was unmounted, but the disk /dev/{} was not powered off: still mounted: {}",
+            v.source,
+            v.disk,
+            others.join(", ")
+        );
+        udisksctl(&["power-off", "-b", &format!("/dev/{}", v.disk)]).map_err(|e| anyhow::anyhow!("could not power off /dev/{}: {e}", v.disk))?;
     }
     Ok(())
+}
+
+/// Runs `cmd` with no stdin and no more than `limit` (a dead NFS server holds `umount` for minutes): past it the child is killed.
+fn succeeds_within(cmd: &mut Command, limit: Duration) -> bool {
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// What still uses the other partitions of `disk` (not `except_dev`) that `scan` does not list: a mount of a hidden or system
+/// volume, an unlocked LUKS or LVM mapping on top of a partition (`dm-0`, which is a disk of its own to `scan`), an active swap.
+/// Read from `/sys/block/<disk>/<part>/holders`, mountinfo by major:minor and `/proc/swaps` (all passed in, so a test can fake them).
+fn busy_parts(sys_block: &Path, disk: &str, except_dev: &str, mounts: &[Mount], swaps: &str) -> Vec<String> {
+    let swapped: Vec<String> = swaps
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().next())
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        .collect();
+    let mounted = |majmin: &str| mounts.iter().find(|m| m.majmin == majmin).map(|m| m.point.display().to_string());
+    let mut out = Vec::new();
+    let mut parts: Vec<String> = std::fs::read_dir(sys_block.join(disk)).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(disk)).collect()).unwrap_or_default();
+    parts.sort();
+    for part in parts.into_iter().filter(|p| p != except_dev && sys_block.join(disk).join(p).join("partition").exists()) {
+        let dir = sys_block.join(disk).join(&part);
+        if let Some(at) = mounted(&read(dir.join("dev"))) {
+            out.push(at);
+        }
+        if swapped.contains(&part) {
+            out.push(format!("swap on /dev/{part}"));
+        }
+        let mut holders: Vec<String> = std::fs::read_dir(dir.join("holders")).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        holders.sort();
+        for h in holders {
+            // the mapping is in use when it is mounted or is a swap; one that is only unlocked is named too (it must be closed first)
+            let at = mounted(&read(sys_block.join(&h).join("dev")));
+            out.push(match at {
+                Some(at) => at,
+                None if swapped.contains(&h) => format!("swap on /dev/{h}"),
+                None => format!("/dev/{h} (unlocked on /dev/{part})"),
+            });
+        }
+    }
+    out
+}
+
+/// Mount points of the other partitions of `disk` (not `except`) that are still mounted.
+fn still_mounted(vols: &[Volume], disk: &str, except: &str) -> Vec<String> {
+    vols.iter().filter(|o| o.disk == disk && o.source != except).filter_map(|o| o.mount.as_ref()).map(|m| m.display().to_string()).collect()
 }
 
 #[cfg(test)]
@@ -369,6 +440,69 @@ mod tests {
         assert_eq!(m[0].point, PathBuf::from("/mnt/my disk"));
         assert_eq!((m[0].majmin.as_str(), m[0].fstype.as_str(), m[0].source.as_str()), ("8:1", "ext4", "/dev/sda1"));
         assert_eq!((m[1].fstype.as_str(), m[1].source.as_str()), ("nfs4", "nas:/share"));
+    }
+
+    #[test]
+    fn only_other_mounted_partitions_of_the_same_disk_block_power_off() {
+        let v = |disk: &str, src: &str, m: Option<&str>| Volume {
+            dev: src.trim_start_matches("/dev/").into(),
+            disk: disk.into(),
+            mount: m.map(PathBuf::from),
+            fs: String::new(),
+            label: String::new(),
+            uuid: String::new(),
+            size: 0,
+            removable: true,
+            rotational: false,
+            usb: true,
+            model: String::new(),
+            network: false,
+            source: src.into(),
+        };
+        let all = [v("sdb", "/dev/sdb1", Some("/media/a")), v("sdb", "/dev/sdb2", Some("/media/b")), v("sdb", "/dev/sdb3", None), v("sdc", "/dev/sdc1", Some("/media/c"))];
+        assert_eq!(still_mounted(&all, "sdb", "/dev/sdb1"), vec!["/media/b".to_string()]);
+        assert!(still_mounted(&all, "sdb", "/dev/sdb2").len() == 1 && still_mounted(&all[2..], "sdb", "/dev/sdb3").is_empty());
+    }
+
+    #[test]
+    fn a_unlocked_luks_or_an_active_swap_on_the_same_disk_blocks_power_off() {
+        let root = std::env::temp_dir().join(format!("rf-sys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let w = |rel: &str, text: &str| {
+            let f = root.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        };
+        // sdb1 is the one being ejected; sdb2 is LUKS unlocked as dm-0 and mounted; sdb3 is swap; sdb4 is a hidden system mount;
+        // sdb5 is free; sdc1 belongs to another disk
+        for (n, mm) in [("sdb1", "8:17"), ("sdb2", "8:18"), ("sdb3", "8:19"), ("sdb4", "8:20"), ("sdb5", "8:21")] {
+            w(&format!("sdb/{n}/dev"), mm);
+            w(&format!("sdb/{n}/partition"), "1");
+        }
+        w("sdb/dev", "8:16");
+        w("sdc/sdc1/dev", "8:33");
+        w("sdc/sdc1/partition", "1");
+        std::fs::create_dir_all(root.join("sdb/sdb2/holders/dm-0")).unwrap();
+        w("dm-0/dev", "253:0");
+        let mounts = parse_mountinfo(
+            "36 35 253:0 / /mnt/secret rw - ext4 /dev/mapper/crypt rw\n37 35 8:20 / /boot rw - ext4 /dev/sdb4 rw\n38 35 8:17 / /media/me rw - vfat /dev/sdb1 rw\n39 35 8:33 / /media/other rw - ext4 /dev/sdc1 rw\n",
+        );
+        let swaps = "Filename Type Size Used Priority\n/dev/sdb3 partition 1000 0 -2\n";
+        let busy = busy_parts(&root, "sdb", "sdb1", &mounts, swaps);
+        assert_eq!(busy, vec!["/mnt/secret".to_string(), "swap on /dev/sdb3".to_string(), "/boot".to_string()], "{busy:?}");
+        // nothing else: sdb1 itself is the one asked for, and sdc1 is another disk
+        assert!(busy_parts(&root, "sdb", "sdb1", &[], "").len() == 1, "an unlocked mapping alone is named");
+        assert!(busy_parts(&root, "sdc", "sdc1", &mounts, swaps).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_killed_at_its_limit() {
+        let t = Instant::now();
+        assert!(!succeeds_within(Command::new("sleep").arg("30"), Duration::from_millis(300)));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(succeeds_within(&mut Command::new("true"), Duration::from_secs(5)));
+        assert!(!succeeds_within(&mut Command::new("false"), Duration::from_secs(5)));
     }
 
     #[test]

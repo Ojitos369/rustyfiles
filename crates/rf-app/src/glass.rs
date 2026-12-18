@@ -455,6 +455,7 @@ pub fn forget_window(hwnd: isize) {
 }
 
 #[cfg(test)]
+#[cfg(windows)] // rf-win test helpers that rf-linux lacks (audit finding 13)
 mod tests {
     use super::{LensPhase, OVERLAP, SETTLE};
     use std::time::{Duration, Instant};
