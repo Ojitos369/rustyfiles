@@ -725,23 +725,31 @@ fn finish_move(run: &mut Run, copied: Copied, dirs: HashSet<PathBuf>) -> bool {
         }
     }
     let mut ok = true;
+    // the files this removed a name of: another name of one (a hard link) has a new ctime from that alone
+    let mut unlinked: HashSet<Id> = HashSet::new();
     for (p, to, copied_as) in copied {
-        match (std::fs::symlink_metadata(&p), std::fs::symlink_metadata(&to)) {
+        let id = match (std::fs::symlink_metadata(&p), std::fs::symlink_metadata(&to)) {
             (Ok(a), Ok(b)) if id_of(&a) != id_of(&b) => {
                 // changed since its copy ended: the copy is the older version, so the source stays (review v3 H1).
                 // (a folder has no stamp: removing what it held changes it, and a folder still holding something is not removed)
-                if copied_as.is_some_and(|st| st != stamp(&a)) {
+                let now = stamp(&a);
+                let ours = |st: Stamp| unlinked.contains(&id_of(&a)) && Stamp { ctime: now.ctime, ..st } == now;
+                if copied_as.is_some_and(|st| st != now && !ours(st)) {
                     run.note(&p, "kept: it changed after it was copied, and the copy has the older version");
                     continue;
                 }
+                id_of(&a)
             }
             _ => {
                 run.fail(&p, &std::io::Error::other("kept: it could not be told apart from its copy"));
                 ok = false;
                 continue;
             }
-        }
+        };
         let r = if copied_as.is_none() { std::fs::remove_dir(&p) } else { std::fs::remove_file(&p) };
+        if r.is_ok() && copied_as.is_some() {
+            unlinked.insert(id);
+        }
         match r {
             Err(e) if e.raw_os_error() == Some(libc::ENOTEMPTY) => run.note(&p, "kept: it holds items that were not moved"),
             Err(e) => {
@@ -1914,6 +1922,23 @@ mod tests {
         assert!(!d.join("src/x/g").exists());
         assert_eq!(std::fs::read(d.join("to/x/g")).unwrap(), b"2");
         assert_eq!(*t.results.lock().unwrap(), vec![(d.join("src/x/g"), d.join("to/x/g"))]);
+    }
+
+
+    /// Removing one name of a file with two (a hard link) changes its ctime: the other name was
+    /// then taken for a file changed after its copy, and kept with a false warning.
+    #[test]
+    fn a_move_removes_both_names_of_a_hard_linked_file() {
+        let d = scratch("hard-links");
+        std::fs::create_dir_all(d.join("src/x")).unwrap();
+        std::fs::write(d.join("src/x/a"), b"1").unwrap();
+        std::fs::hard_link(d.join("src/x/a"), d.join("src/x/b")).unwrap();
+        // a folder onto a folder: copied, then the sources removed, on one file system too
+        std::fs::create_dir_all(d.join("to/x")).unwrap();
+        let t = tracker();
+        assert!(transfer(Transfer::Move, &[d.join("src/x")], &d.join("to"), &t).unwrap());
+        assert!(!d.join("src/x").exists());
+        assert_eq!(std::fs::read(d.join("to/x/b")).unwrap(), b"1");
     }
 
 }
