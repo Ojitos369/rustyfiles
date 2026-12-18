@@ -130,7 +130,8 @@ pub fn default_transfer(sources: &[PathBuf], dest_dir: &Path, ctrl: bool, shift:
         return Transfer::Move;
     }
     use std::os::unix::fs::MetadataExt;
-    let same_dev = sources.first().and_then(|s| std::fs::metadata(s).ok()).zip(std::fs::metadata(dest_dir).ok())
+    // (shown names of files that are not UTF-8 are turned back into the real ones first)
+    let same_dev = sources.first().and_then(|s| std::fs::metadata(crate::listing::resolve(s)).ok()).zip(std::fs::metadata(crate::listing::resolve(dest_dir)).ok())
         .is_some_and(|(a, b)| a.dev() == b.dev());
     if same_dev { Transfer::Move } else { Transfer::Copy }
 }
