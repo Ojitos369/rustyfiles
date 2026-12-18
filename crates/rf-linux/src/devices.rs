@@ -342,19 +342,30 @@ pub fn eject(letter: char) -> anyhow::Result<()> {
         return Ok(());
     }
     if v.mount.is_some() {
-        udisksctl(&["unmount", "-b", &v.source])?;
+        udisksctl(&["unmount", "-b", &v.source]).map_err(|e| anyhow::anyhow!("could not unmount {}: {e}", v.source))?;
     }
-    // a USB disk is switched off as well (safe to pull out); its other partitions must be unmounted first
-    if v.removable && !v.dev.starts_with("sr") {
-        let others: Vec<Volume> = scan().into_iter().filter(|o| o.disk == v.disk && o.mount.is_some()).collect();
-        for o in others {
-            udisksctl(&["unmount", "-b", &o.source])?;
-        }
-        let _ = udisksctl(&["power-off", "-b", &format!("/dev/{}", v.disk)]);
-    } else if v.dev.starts_with("sr") {
-        let _ = Command::new("eject").arg(&v.source).status();
+    if v.dev.starts_with("sr") {
+        let out = Command::new("eject").arg(&v.source).stdin(Stdio::null()).output().map_err(|e| anyhow::anyhow!("eject: {e} (install eject)"))?;
+        anyhow::ensure!(out.status.success(), "could not eject {}: {}", v.source, String::from_utf8_lossy(&out.stderr).trim());
+    } else if v.removable {
+        // Only the partition asked for is unmounted (audit finding 12): the others may hold files in use. If any is still
+        // mounted the disk is left powered and the user is told which, instead of pulling it from under them.
+        let others = still_mounted(&scan(), &v.disk, &v.source);
+        anyhow::ensure!(
+            others.is_empty(),
+            "{} was unmounted, but the disk /dev/{} was not powered off: still mounted: {}",
+            v.source,
+            v.disk,
+            others.join(", ")
+        );
+        udisksctl(&["power-off", "-b", &format!("/dev/{}", v.disk)]).map_err(|e| anyhow::anyhow!("could not power off /dev/{}: {e}", v.disk))?;
     }
     Ok(())
+}
+
+/// Mount points of the other partitions of `disk` (not `except`) that are still mounted.
+fn still_mounted(vols: &[Volume], disk: &str, except: &str) -> Vec<String> {
+    vols.iter().filter(|o| o.disk == disk && o.source != except).filter_map(|o| o.mount.as_ref()).map(|m| m.display().to_string()).collect()
 }
 
 #[cfg(test)]
@@ -369,6 +380,28 @@ mod tests {
         assert_eq!(m[0].point, PathBuf::from("/mnt/my disk"));
         assert_eq!((m[0].majmin.as_str(), m[0].fstype.as_str(), m[0].source.as_str()), ("8:1", "ext4", "/dev/sda1"));
         assert_eq!((m[1].fstype.as_str(), m[1].source.as_str()), ("nfs4", "nas:/share"));
+    }
+
+    #[test]
+    fn only_other_mounted_partitions_of_the_same_disk_block_power_off() {
+        let v = |disk: &str, src: &str, m: Option<&str>| Volume {
+            dev: src.trim_start_matches("/dev/").into(),
+            disk: disk.into(),
+            mount: m.map(PathBuf::from),
+            fs: String::new(),
+            label: String::new(),
+            uuid: String::new(),
+            size: 0,
+            removable: true,
+            rotational: false,
+            usb: true,
+            model: String::new(),
+            network: false,
+            source: src.into(),
+        };
+        let all = [v("sdb", "/dev/sdb1", Some("/media/a")), v("sdb", "/dev/sdb2", Some("/media/b")), v("sdb", "/dev/sdb3", None), v("sdc", "/dev/sdc1", Some("/media/c"))];
+        assert_eq!(still_mounted(&all, "sdb", "/dev/sdb1"), vec!["/media/b".to_string()]);
+        assert!(still_mounted(&all, "sdb", "/dev/sdb2").len() == 1 && still_mounted(&all[2..], "sdb", "/dev/sdb3").is_empty());
     }
 
     #[test]
