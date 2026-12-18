@@ -4085,17 +4085,25 @@ impl FolderView {
                     // so, once per folder and session, in the Status Center (it only went to the log)
                     #[cfg(not(windows))]
                     {
-                        static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                        // (told once per folder and kind, listing or search, whatever its counts say:
+                        // the counts change from one refresh to the next; the oldest is forgotten past 256)
+                        static TOLD: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
                         let here = match self.location() {
-                            Location::Path(p) => Some(p.clone()),
-                            Location::Search { root, .. } => Some(root.clone()),
+                            Location::Path(p) => Some((p.clone(), false)),
+                            Location::Search { root, .. } => Some((root.clone(), true)),
                             _ => None,
                         };
-                        for note in here.map(|h| rf_win::notices::take_for(&h)).unwrap_or_default() {
-                            if TOLD.lock().unwrap().contains(&note) {
+                        for note in here.as_ref().map(|h| rf_win::notices::take_for(&h.0)).unwrap_or_default() {
+                            let key = here.clone().unwrap_or_default();
+                            let mut told = TOLD.lock().unwrap();
+                            if told.contains(&key) {
                                 continue;
                             }
-                            TOLD.lock().unwrap().push(note.clone());
+                            if told.len() >= 256 {
+                                told.remove(0);
+                            }
+                            told.push(key);
+                            drop(told);
                             crate::status_center::start(cx, t!("Bazı öğeler okunamadı").to_string(), move |_| anyhow::bail!("{note}"));
                         }
                     }

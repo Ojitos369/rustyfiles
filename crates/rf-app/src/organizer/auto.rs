@@ -160,6 +160,11 @@ pub fn sync(cx: &mut App) {
         .detach();
     }
     let tx = cx.global::<Auto>().tx.clone();
+    // Linux: the old watches go first. Each tree watch takes up to half of the user's inotify watches,
+    // and a new walk beside an old one got ENOSPC and told a false "more folders than inotify can watch"
+    // (a dropped watch stops its walk within a few folders and lets its watches go).
+    #[cfg(not(windows))]
+    cx.update_global::<Auto, _>(|a, _| a.watches.clear());
     let mut watches = Vec::new();
     for w in &wants {
         let Some(tx) = tx.clone() else { break };
@@ -169,13 +174,15 @@ pub fn sync(cx: &mut App) {
             let _ = tx.lock().unwrap().unbounded_send(Msg { key: key.clone(), paths, rescan, attempt: 0 });
         };
         if w.tree {
+            #[cfg(not(windows))]
+            let tree_key = w.key.clone();
             match rf_win::tree_watch::watch_tree(&w.folder, SETTLE, move |c| {
                 // Linux walks the tree on the watch's own thread, so a tree too big for inotify
                 // is told here, later; it waits for the interface thread, which a message wakes
                 #[cfg(not(windows))]
                 {
                     if let Some(e) = &c.error {
-                        TREE_ERRORS.lock().unwrap().push(e.clone());
+                        TREE_ERRORS.lock().unwrap().push((tree_key.clone(), e.clone()));
                     }
                 }
                 send(c.paths, c.rescan)
@@ -197,22 +204,28 @@ pub fn sync(cx: &mut App) {
     });
 }
 
-/// Linux: errors of tree watches, from their own threads, until [`on_msg`] shows them.
+/// Linux: errors of tree watches (by the watched folder's key), from their own threads, until [`on_msg`] shows them.
 #[cfg(not(windows))]
-static TREE_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TREE_ERRORS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 fn on_msg(msg: Msg, cx: &mut App) {
     // once per message and session, in the Status Center (it only went to the log)
     #[cfg(not(windows))]
     {
+        // (once per folder, whatever the text says; the oldest is forgotten past 256)
         static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let errors = std::mem::take(&mut *TREE_ERRORS.lock().unwrap());
-        for e in errors {
+        for (folder, e) in errors {
             log::warn!("organizer: {e}");
-            if TOLD.lock().unwrap().contains(&e) {
+            let mut told = TOLD.lock().unwrap();
+            if told.contains(&folder) {
                 continue;
             }
-            TOLD.lock().unwrap().push(e.clone());
+            if told.len() >= 256 {
+                told.remove(0);
+            }
+            told.push(folder);
+            drop(told);
             crate::status_center::start(cx, t!("Dosya düzenleyici").to_string(), move |_| anyhow::bail!("{e}"));
         }
     }

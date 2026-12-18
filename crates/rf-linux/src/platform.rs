@@ -3350,7 +3350,12 @@ pub mod listing {
         // a drive in the list that is not mounted yet: opening it mounts it (udisks2)
         if !dir.exists() {
             match crate::devices::mount_for(dir) {
-                Ok(Some(at)) if at != dir => return list_dir(&at, batch_size, cancel, on_batch),
+                Ok(Some(at)) if at != dir => {
+                    let r = list_dir(&at, batch_size, cancel, on_batch);
+                    // (the view asks for its note by the folder it opened, not by where it got mounted)
+                    crate::notices::rekey(&at, dir);
+                    return r;
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(ListError::NotFound),
                 Err(e) => {
@@ -4960,18 +4965,23 @@ pub mod shell {
     /// How a terminal is told to open in `dir`: the arguments that name the folder, for the ones that do not keep the
     /// working directory they are started in (a running GNOME Terminal or Konsole reuses its own window and ignores it).
     /// A program we know nothing special about gets none: it is started in the folder and opens there.
-    pub fn terminal_args(program: &str, dir: &Path) -> Vec<String> {
+    /// The folder keeps its real bytes (L5: a folder whose name is not UTF-8 was named with U+FFFD).
+    pub fn terminal_args(program: &str, dir: &Path) -> Vec<std::ffi::OsString> {
         args_of(&terminal_kind(program), dir)
     }
 
-    fn args_of(kind: &str, dir: &Path) -> Vec<String> {
-        let d = dir.to_string_lossy().into_owned();
+    fn args_of(kind: &str, dir: &Path) -> Vec<std::ffi::OsString> {
+        let with = |flag: &str| {
+            let mut a = std::ffi::OsString::from(flag);
+            a.push(dir.as_os_str());
+            a
+        };
         match kind {
             // one token, so that a folder name starting with "-" is never read as an option
-            "gnome-terminal" | "xfce4-terminal" | "tilix" | "alacritty" | "foot" => vec![format!("--working-directory={d}")],
-            "konsole" => vec![format!("--workdir={d}")],
-            "wezterm" => vec!["start".into(), format!("--cwd={d}")],
-            "kitty" => vec![format!("--directory={d}")],
+            "gnome-terminal" | "xfce4-terminal" | "tilix" | "alacritty" | "foot" => vec![with("--working-directory=")],
+            "konsole" => vec![with("--workdir=")],
+            "wezterm" => vec!["start".into(), with("--cwd=")],
+            "kitty" => vec![with("--directory=")],
             _ => Vec::new(),
         }
     }
@@ -5139,7 +5149,7 @@ pub mod shell {
         let (exe, kind) = resolve_terminal(program);
         anyhow::ensure!(admin_terminal_supported(&kind), "{kind} cannot start a program with arguments the way this needs: choose another terminal in Settings (gnome-terminal, konsole, xfce4-terminal, xterm...) to open one as administrator");
         let mut argv = vec![exe];
-        argv.extend(terminal_args(program, dir));
+        argv.extend(terminal_args(program, dir).into_iter().map(|a| a.to_string_lossy().into_owned()));
         argv.extend(terminal_exec_flag(program));
         let d = dir.to_string_lossy().into_owned();
         let script = admin_script(pkexec, &trusted_tool("sh").unwrap_or_else(|| "/bin/sh".into()));
@@ -5399,7 +5409,7 @@ pub mod shell {
             // it is not found: the wrapper stays, and is taken for a program that only knows -e
             let (exe, kind) = resolve_terminal_with(&lk, &|_| None);
             assert_eq!((exe.as_str(), kind.as_str()), (lk.as_str(), "x-terminal-emulator"));
-            assert_eq!(args_of("x-terminal-emulator", Path::new("/x")), Vec::<String>::new());
+            assert!(args_of("x-terminal-emulator", Path::new("/x")).is_empty());
             assert_eq!(exec_flag_of("x-terminal-emulator"), ["-e"]);
             // a plain terminal is itself
             assert_eq!(resolve_terminal_with("/usr/bin/konsole", &|_| None), ("/usr/bin/konsole".to_string(), "konsole".to_string()));
@@ -5582,7 +5592,11 @@ pub mod shell {
             assert_eq!(terminal_args("wezterm", d), ["start", "--cwd=/tmp/a folder"]);
             assert_eq!(terminal_args("alacritty", d), ["--working-directory=/tmp/a folder"]);
             // a terminal we know nothing special about opens where it is started
-            assert_eq!(terminal_args("xterm", d), Vec::<String>::new());
+            assert!(terminal_args("xterm", d).is_empty());
+            // a folder whose name is not UTF-8 keeps its bytes
+            use std::os::unix::ffi::OsStrExt;
+            let raw = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/raw\xff"));
+            assert_eq!(terminal_args("gnome-terminal", raw)[0].as_bytes(), b"--working-directory=/tmp/raw\xff");
         }
 
         #[test]
@@ -5611,7 +5625,8 @@ pub mod shell {
             std::fs::create_dir_all(&raw).unwrap();
             open_terminal_with(&d.join("raw\\xFF"), script.to_str()).unwrap();
             let got = wait_mark();
-            assert!(got.windows(4).any(|w| w == b"raw\xff"), "{:?}", String::from_utf8_lossy(&got));
+            // in the working folder and in the argument naming it (the line is "$PWD|$*")
+            assert_eq!(got.windows(4).filter(|w| *w == b"raw\xff").count(), 2, "{:?}", String::from_utf8_lossy(&got));
             std::fs::remove_file(&mark).unwrap();
             open_terminal_with(&dir, script.to_str()).unwrap();
             let text = String::from_utf8(wait_mark()).unwrap();
@@ -5947,6 +5962,14 @@ pub mod notices {
             q.remove(0);
         }
         q.push((dir.to_path_buf(), note));
+    }
+    /// The note waiting under `from` now waits under `to`.
+    pub fn rekey(from: &Path, to: &Path) {
+        let mut q = QUEUE.lock().unwrap();
+        let Some(i) = q.iter().position(|(d, _)| d == from) else { return };
+        let (_, note) = q.remove(i);
+        q.retain(|(d, _)| d != to);
+        q.push((to.to_path_buf(), note));
     }
     /// The notes for `dir` (a shown or a real path), taken out of the queue.
     pub fn take_for(dir: &Path) -> Vec<String> {
@@ -6381,5 +6404,16 @@ mod odd_name_tests {
         assert_eq!(got[1].name.as_ref(), "sub");
         assert!(got[1].is_dir());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_note_of_a_drive_mounted_on_opening_waits_under_the_folder_opened() {
+        // L4: the listing of a drive mounted when opened told its note under the mount point, and
+        // the view asked for it under the folder it opened: it stayed in the queue for ever
+        let (at, asked) = (Path::new("/run/media/u/rf-rekey-at"), Path::new("/rf-rekey-asked"));
+        crate::notices::push(at, "n".into());
+        crate::notices::rekey(at, asked);
+        assert!(crate::notices::take_for(at).is_empty());
+        assert_eq!(crate::notices::take_for(asked), vec!["n".to_string()]);
     }
 }
