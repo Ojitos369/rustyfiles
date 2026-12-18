@@ -77,7 +77,24 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
+      - name: System libraries (X11, Wayland, fonts, audio, TLS)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libfontconfig-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xinput-dev libx11-xcb-dev libasound2-dev \
+            libvulkan-dev libdbus-1-dev
       - name: Check rf-linux
         run: cargo check --locked -p rf-linux --target x86_64-unknown-linux-gnu
       - name: Test rf-linux
         run: cargo test --locked -p rf-linux --target x86_64-unknown-linux-gnu
+      - name: Check the app (rustyfiles and directlook) and its tests
+        run: |
+          cargo check --locked -p rf-app --bin rustyfiles --bin directlook --target x86_64-unknown-linux-gnu
+          cargo check --locked -p rf-app --lib --tests --target x86_64-unknown-linux-gnu
+      - name: Test the crates shared with the other platforms
+        run: cargo test --locked -p rf-core -p rf-archive -p rf-nearby --target x86_64-unknown-linux-gnu
+      # Not run yet on Linux, on purpose:
+      # - `cargo test -p rf-app --lib` compiles (the Windows-only test modules carry #[cfg(windows)]) but 85 of its ~1070 tests
+      #   fail at run time on Linux, where they lean on Windows behaviour. Only the compile is checked until they are sorted.
+      # - `-p rf-convert` was not measured on Linux.
