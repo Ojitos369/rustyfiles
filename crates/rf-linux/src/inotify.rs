@@ -92,7 +92,7 @@ pub fn watch(dir: &Path, debounce: Duration, on_change: impl Fn(Burst) + Send + 
         // (shown the way the listing shows it, so a name that is not UTF-8 matches its entry: audit finding 7)
         let name = crate::listing::display_name(std::ffi::OsStr::from_bytes(name));
         // the part file of a copy in progress is not a change to show (its rename at the end is)
-        if name.ends_with(".rf-part") {
+        if is_temp_name(&name) {
             return;
         }
         if b.names.len() < MAX_NAMES {
@@ -347,7 +347,7 @@ fn tree_take(t: &mut Tree, seen: &mut HashSet<PathBuf>, b: &mut TreeBurst, e: &l
         return;
     }
     let Some(parent) = t.dirs.get(&e.wd) else { return };
-    if name.is_empty() || name.ends_with(b".rf-part") {
+    if name.is_empty() || is_temp_name(&String::from_utf8_lossy(name)) {
         return;
     }
     let path = parent.join(std::ffi::OsStr::from_bytes(name));
@@ -453,6 +453,22 @@ mod tests {
     }
 
     #[test]
+    fn work_names_are_ignored_by_both_watches() {
+        assert!(is_temp_name(".rf-0123456789abcdef.part") && is_temp_name(".rf-0123456789abcdef.old") && is_temp_name("a.rf-part"));
+        assert!(!is_temp_name("a.txt") && !is_temp_name(".rf-xyz.part"));
+        let d = scratch("tree-temp");
+        let (_ino, mut t) = bare_tree(&d, 100);
+        let (mut b, mut seen) = (TreeBurst::default(), HashSet::new());
+        let e = event(t.root_wd, libc::IN_CREATE);
+        tree_take(&mut t, &mut seen, &mut b, &e, b".rf-0123456789abcdef.part");
+        tree_take(&mut t, &mut seen, &mut b, &e, b".rf-0123456789abcdef.old");
+        assert!(b.paths.is_empty() && !b.rescan);
+        tree_take(&mut t, &mut seen, &mut b, &e, b"real.txt");
+        assert_eq!(b.paths, vec![d.join("real.txt")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_delete_and_a_create_are_reported_by_name() {
         let d = scratch("names");
         std::fs::write(d.join("old"), b"x").unwrap();
@@ -464,6 +480,9 @@ mod tests {
         std::fs::remove_file(d.join("old")).unwrap();
         std::fs::write(d.join("new"), b"y").unwrap();
         std::fs::write(d.join("a.rf-part"), b"z").unwrap();
+        // the copy engine's names for work in progress (ops.rs `sibling`)
+        std::fs::write(d.join(".rf-0123456789abcdef.part"), b"z").unwrap();
+        std::fs::write(d.join(".rf-0123456789abcdef.old"), b"z").unwrap();
         let (names, _) = gather(&rx, |n, _| n.len() >= 2);
         assert_eq!(names, vec!["new".to_string(), "old".to_string()]);
         drop(w);
