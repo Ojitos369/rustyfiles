@@ -4783,12 +4783,26 @@ pub mod shell {
             return (program.to_string(), kind);
         };
         match real.strip_suffix(".wrapper") {
-            Some(base) => match lookup(base) {
+            // (a wrapper of a terminal with no rule of ours stays: it is what turns the `-e` that follows into that terminal's own way)
+            Some(base) if is_known_terminal(base) => match lookup(base) {
                 Some(path) => (path, base.to_string()),
                 None => (program.to_string(), kind),
             },
+            Some(_) => (program.to_string(), kind),
             None => (lookup(&real).unwrap_or_else(|| program.to_string()), real),
         }
+    }
+
+    /// A terminal whose way of taking a command is known here ([`exec_flag_of`]); xterm is the model of `-e`.
+    fn is_known_terminal(kind: &str) -> bool {
+        TERMINALS.iter().any(|t| *t != "x-terminal-emulator" && *t == kind)
+    }
+
+    /// Whether the line of a terminal that runs a program with SEVERAL arguments ("as administrator") can be built for `kind`: a
+    /// known terminal, or `x-terminal-emulator` or a `.wrapper` (Debian's script that turns xterm's `-e` into the real one's). Any
+    /// other terminal (mate-terminal, terminator, lxterminal...) takes `-e` as ONE string or not at all: its shell would not be root.
+    fn admin_terminal_supported(kind: &str) -> bool {
+        is_known_terminal(kind) || kind == "x-terminal-emulator" || kind.ends_with(".wrapper")
     }
 
     fn resolve_terminal(program: &str) -> (String, String) {
@@ -4949,8 +4963,9 @@ pub mod shell {
     }
 
     /// The line that starts `terminal` with the root shell of [`ADMIN_SCRIPT`] in `dir`.
-    fn admin_terminal_argv(program: &str, dir: &Path) -> Vec<String> {
+    fn admin_terminal_argv(program: &str, dir: &Path) -> anyhow::Result<Vec<String>> {
         let (exe, kind) = resolve_terminal(program);
+        anyhow::ensure!(admin_terminal_supported(&kind), "{kind} cannot start a program with arguments the way this needs: choose another terminal in Settings (gnome-terminal, konsole, xfce4-terminal, xterm...) to open one as administrator");
         let mut argv = vec![exe];
         argv.extend(terminal_args(program, dir));
         argv.extend(terminal_exec_flag(program));
@@ -4960,7 +4975,13 @@ pub mod shell {
         } else {
             argv.extend(["sh".into(), "-c".into(), ADMIN_SCRIPT.into(), "sh".into(), d]);
         }
-        argv
+        Ok(argv)
+    }
+
+    /// Whether `argv` really starts pkexec as a program: the script handed to the shell begins with it (not just a mention of the
+    /// word somewhere in the text), and so does the one string Tilix is given.
+    fn runs_pkexec(argv: &[String]) -> bool {
+        argv.iter().any(|a| a.split_whitespace().next() == Some("pkexec") || a.strip_prefix("sh -c '").is_some_and(|r| r.starts_with("pkexec ")))
     }
 
     /// "Open in Terminal as administrator": the user's terminal, in `dir`, with a root shell (pkexec) in it. A terminal that cannot
@@ -4969,9 +4990,9 @@ pub mod shell {
         anyhow::ensure!(admin_available(), "pkexec (polkit) is not installed");
         let env = std::env::var("TERMINAL").ok();
         let program = terminal_to_start(&chosen_terminal(), env.as_deref(), &program_installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
-        let argv = admin_terminal_argv(&program, dir);
-        // the line must carry pkexec: a terminal that ignored it would open a plain shell that only looks like an administrator's
-        anyhow::ensure!(argv.iter().any(|a| a.contains("pkexec")), "the administrator command is missing");
+        let argv = admin_terminal_argv(&program, dir)?;
+        // the line must start pkexec: a terminal that ignored it would open a plain shell that only looks like an administrator's
+        anyhow::ensure!(runs_pkexec(&argv), "the administrator command is missing");
         let mut child = std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .current_dir(dir)
@@ -5078,18 +5099,18 @@ pub mod shell {
 
         #[test]
         fn the_administrator_terminal_is_the_users_with_a_root_shell_inside() {
-            let a = admin_terminal_argv("gnome-terminal", Path::new("/tmp/a b"));
+            let a = admin_terminal_argv("gnome-terminal", Path::new("/tmp/a b")).unwrap();
             assert_eq!(&a[..3], ["gnome-terminal", "--working-directory=/tmp/a b", "--"]);
             assert_eq!(&a[3..5], ["sh", "-c"]);
             assert!(a[5].starts_with("pkexec sh -c "), "{}", a[5]);
             assert_eq!(&a[6..], ["sh", "/tmp/a b"]);
-            assert_eq!(&admin_terminal_argv("xfce4-terminal", Path::new("/x"))[..3], ["xfce4-terminal", "--working-directory=/x", "-x"]);
-            assert_eq!(&admin_terminal_argv("konsole", Path::new("/x"))[..3], ["konsole", "--workdir=/x", "-e"]);
-            assert_eq!(&admin_terminal_argv("wezterm", Path::new("/x"))[..4], ["wezterm", "start", "--cwd=/x", "--"]);
+            assert_eq!(&admin_terminal_argv("xfce4-terminal", Path::new("/x")).unwrap()[..3], ["xfce4-terminal", "--working-directory=/x", "-x"]);
+            assert_eq!(&admin_terminal_argv("konsole", Path::new("/x")).unwrap()[..3], ["konsole", "--workdir=/x", "-e"]);
+            assert_eq!(&admin_terminal_argv("wezterm", Path::new("/x")).unwrap()[..4], ["wezterm", "start", "--cwd=/x", "--"]);
             // kitty and foot take the command as the rest of the line
-            assert_eq!(&admin_terminal_argv("kitty", Path::new("/x"))[..3], ["kitty", "--directory=/x", "sh"]);
+            assert_eq!(&admin_terminal_argv("kitty", Path::new("/x")).unwrap()[..3], ["kitty", "--directory=/x", "sh"]);
             // Tilix takes one string, quoted for a shell, even when the folder has a quote in it
-            let t = admin_terminal_argv("tilix", Path::new("/x/it's"));
+            let t = admin_terminal_argv("tilix", Path::new("/x/it's")).unwrap();
             assert_eq!(&t[..3], ["tilix", "--working-directory=/x/it's", "-e"]);
             assert_eq!(t.len(), 4);
             let words = std::process::Command::new("sh").args(["-c", "eval \"set -- $1\"; printf '%s\\n' \"$#\" \"$1\" \"$2\" \"$4\" \"$5\"", "sh", &t[3]]).output().unwrap();
@@ -5133,6 +5154,22 @@ pub mod shell {
             assert_eq!(exec_flag_of("x-terminal-emulator"), ["-e"]);
             // a plain terminal is itself
             assert_eq!(resolve_terminal_with("/usr/bin/konsole", &|_| None), ("/usr/bin/konsole".to_string(), "konsole".to_string()));
+            // a wrapper of a terminal with no rule here (mate-terminal) is kept even when that terminal is installed: the wrapper
+            // is what translates `-e`
+            let mate = d.join("mate-terminal.wrapper");
+            std::fs::write(&mate, "").unwrap();
+            let link2 = d.join("x-terminal-emulator2");
+            std::os::unix::fs::symlink(&mate, &link2).unwrap();
+            let lk2 = link2.to_string_lossy().into_owned();
+            let (exe, kind) = resolve_terminal_with(&lk2, &|n| (n == "mate-terminal").then(|| "/usr/bin/mate-terminal".to_string()));
+            assert_eq!((exe.as_str(), kind.as_str()), (lk2.as_str(), "x-terminal-emulator2"));
+            assert!(!admin_terminal_supported("mate-terminal") && !admin_terminal_supported("terminator") && !admin_terminal_supported("lxterminal") && !admin_terminal_supported("qterminal"));
+            assert!(admin_terminal_supported("x-terminal-emulator") && admin_terminal_supported("konsole") && admin_terminal_supported("mate-terminal.wrapper"));
+            assert!(admin_terminal_argv("mate-terminal", Path::new("/x")).is_err());
+            assert!(admin_terminal_argv("/usr/bin/terminator", Path::new("/x")).is_err());
+            // the guard looks at the program, not at the text of the script
+            assert!(runs_pkexec(&admin_terminal_argv("konsole", Path::new("/x")).unwrap()) && runs_pkexec(&admin_terminal_argv("tilix", Path::new("/x")).unwrap()));
+            assert!(!runs_pkexec(&["xterm".into(), "-e".into(), "sh".into(), "-c".into(), "echo pkexec".into()]));
             let _ = std::fs::remove_dir_all(&d);
         }
 
