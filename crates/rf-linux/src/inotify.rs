@@ -104,7 +104,7 @@ fn run(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, on_change: impl Fn(
                     }
                     let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
                     // the part file of a copy in progress is not a change to show (its rename at the end is)
-                    if name.ends_with(".rf-part") {
+                    if name.ends_with(".rf-part") || crate::ops::is_work_name(&name) {
                         continue;
                     }
                     if names.len() < MAX_NAMES {
@@ -166,6 +166,9 @@ mod tests {
         std::fs::remove_file(d.join("old")).unwrap();
         std::fs::write(d.join("new"), b"y").unwrap();
         std::fs::write(d.join("a.rf-part"), b"z").unwrap();
+        // the copy engine's names for work in progress (ops.rs `sibling`)
+        std::fs::write(d.join(".rf-0123456789abcdef.part"), b"z").unwrap();
+        std::fs::write(d.join(".rf-0123456789abcdef.old"), b"z").unwrap();
         let (names, _) = gather(&rx, |n, _| n.len() >= 2);
         assert_eq!(names, vec!["new".to_string(), "old".to_string()]);
         drop(w);

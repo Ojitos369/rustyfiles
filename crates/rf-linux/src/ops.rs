@@ -78,7 +78,8 @@ impl<'a> Run<'a> {
     fn step(&mut self, name: &Path) {
         self.done_items = self.done_items.saturating_add(1);
         let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
-        (self.tracker.on_progress)(self.done_items, self.totals().0, label);
+        // (total, done): the order the app reads (status_center) and the Windows engine sends
+        (self.tracker.on_progress)(self.totals().0, self.done_items, label);
     }
     fn add_bytes(&mut self, n: u64) {
         self.done_bytes += n;
@@ -131,6 +132,13 @@ fn sibling(dst: &Path, what: &str) -> PathBuf {
         r = (t ^ (u64::from(std::process::id()) << 40) ^ N.fetch_add(0x9e37_79b9, Ordering::Relaxed)).to_ne_bytes();
     }
     dst.with_file_name(format!(".rf-{:016x}.{what}", u64::from_ne_bytes(r)))
+}
+
+/// Whether `name` is one `sibling` makes: a folder watch leaves these out (the rename at the end is the change to show).
+pub(crate) fn is_work_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".rf-") else { return false };
+    let Some((hex, what)) = rest.split_once('.') else { return false };
+    hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && (what == "part" || what == "old")
 }
 
 /// An item of ours beside the destination (a file or folder being copied, audit finding 2). It
@@ -433,7 +441,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             continue;
         }
         if dest_dir.starts_with(src) {
-            anyhow::bail!("cannot put a folder inside itself: {}", src.display());
+            // the type the app knows, so it shows its own sentence (shellless.rs)
+            return Err(crate::fileops::IntoOwnFolder { folder: src.clone() }.into());
         }
         if exists(&dst) {
             conflict_at.push(plan.len());
@@ -497,7 +506,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     let meter = Meter::default();
     let mut run = Run::new(tracker, &meter);
     tracker.bytes.set(0, 0);
-    (tracker.on_progress)(0, 1, None);
+    (tracker.on_progress)(1, 0, None);
 
     // A move within one file system is a rename, at once, and no byte of it goes through the engine
     // (issue 1292). The renames go first, so only what is really copied is measured.
@@ -554,7 +563,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     }
     let (items, bytes) = run.totals();
     tracker.bytes.set(run.done_bytes, bytes);
-    (tracker.on_progress)(run.done_items.min(items), items, None);
+    (tracker.on_progress)(items, run.done_items.min(items), None);
     if !run.errors.is_empty() {
         anyhow::bail!("{} item(s) failed:\n{}", run.errors.len(), run.errors.join("\n"));
     }
@@ -625,7 +634,7 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
     let mut run = Run::new(tracker, &meter);
     let (items, bytes) = run.totals();
     tracker.bytes.set(0, bytes);
-    (tracker.on_progress)(0, items, None);
+    (tracker.on_progress)(items, 0, None);
     for p in paths {
         if run.cancelled() {
             return Ok(false);
@@ -678,6 +687,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn work_names_are_recognised() {
+        let p = sibling(Path::new("/x/a.txt"), "part");
+        assert!(is_work_name(&p.file_name().unwrap().to_string_lossy()), "{p:?}");
+        assert!(is_work_name(&sibling(Path::new("/x/a"), "old").file_name().unwrap().to_string_lossy()));
+        for n in [".rf-part", "a.part", ".rf-xyz.part", ".rf-0123456789abcdef.txt", ".rf-0123456789abcdef.part.x"] {
+            assert!(!is_work_name(n), "{n}");
+        }
     }
 
     #[test]
@@ -1040,11 +1059,15 @@ mod tests {
             std::fs::write(d.join(f), vec![7u8; 1000 * (i + 1)]).unwrap();
         }
         std::fs::create_dir(d.join("out")).unwrap();
-        let last = Arc::new(std::sync::Mutex::new((0u32, 0u32)));
-        let seen = last.clone();
-        let t = Tracker::new(Box::new(move |done, total, _| *seen.lock().unwrap() = (done, total)), Arc::new(Default::default()));
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<(u32, u32)>::new()));
+        let seen = calls.clone();
+        // the app reads (total, done): a total of 1 with 100 done showed a full bar after the first item
+        let t = Tracker::new(Box::new(move |total, done, _| seen.lock().unwrap().push((total, done))), Arc::new(Default::default()));
         assert!(transfer(Transfer::Copy, &[d.join("src")], &d.join("out"), &t).unwrap());
-        assert_eq!(*last.lock().unwrap(), (6, 6), "3 folders and 3 files");
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|&(t, d)| t >= d && t > 0), "{calls:?}");
+        assert_eq!(calls.first(), Some(&(1, 0)), "nothing done yet");
+        assert_eq!(calls.last(), Some(&(6, 6)), "3 folders and 3 files");
         assert_eq!(t.bytes.get(), (6000, 6000));
         let _ = std::fs::remove_dir_all(&d);
     }
