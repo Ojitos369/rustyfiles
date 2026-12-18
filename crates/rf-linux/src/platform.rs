@@ -3017,6 +3017,10 @@ pub mod listing {
         cancel: &dyn Fn() -> bool,
         on_batch: &mut dyn FnMut(Vec<Entry>),
     ) -> Result<usize, ListError> {
+        let real = resolve(dir);
+        if real != dir {
+            return list_dir(&real, batch_size, cancel, on_batch);
+        }
         // a drive in the list that is not mounted yet: opening it mounts it (udisks2)
         if !dir.exists() {
             match crate::devices::mount_for(dir) {
@@ -3028,10 +3032,6 @@ pub mod listing {
                     return Err(ListError::NotReady);
                 }
             }
-        }
-        let real = resolve(dir);
-        if real != dir {
-            return list_dir(&real, batch_size, cancel, on_batch);
         }
         let rd = std::fs::read_dir(dir).map_err(map_err)?;
         let cap = batch_size.max(1).min(4096);
@@ -5206,6 +5206,104 @@ mod rename_tests {
         }
         assert_eq!(std::fs::read(&a).unwrap(), b"A");
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Names that are not UTF-8 and listings with unreadable entries (audit findings 7 and 8).
+#[cfg(test)]
+mod odd_name_tests {
+    use super::{fileops, listing};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rf-odd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v = Vec::new();
+        listing::list_dir(dir, 64, &|| false, &mut |b| v.extend(b.into_iter().map(|e| e.name.to_string()))).unwrap();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn shown_names_are_distinct_and_reversible() {
+        assert_eq!(listing::display_name(OsStr::from_bytes(b"caf\xe9.txt")), "caf\\xE9.txt");
+        assert_eq!(listing::display_name(OsStr::from_bytes(b"\xff\xfe")), "\\xFF\\xFE");
+        assert_eq!(listing::display_name(OsStr::new("café")), "café");
+        assert_eq!(listing::unescape("caf\\xE9.txt").unwrap().as_bytes(), b"caf\xe9.txt");
+        assert!(listing::unescape("plain").is_none());
+        assert!(listing::unescape("\\x+F").is_none());
+    }
+
+    #[test]
+    fn list_stat_rename_delete_copy_with_names_that_are_not_utf8() {
+        let d = scratch("names");
+        let ff = OsStr::from_bytes(b"\xff\xfe");
+        let latin = OsStr::from_bytes(b"caf\xe9.txt");
+        let latin2 = OsStr::from_bytes(b"caf\xe8.txt"); // lossily both were "caf\u{FFFD}.txt"
+        std::fs::write(d.join(ff), b"ff").unwrap();
+        std::fs::write(d.join(latin), b"e9").unwrap();
+        std::fs::write(d.join(latin2), b"e8").unwrap();
+        std::fs::create_dir(d.join(OsStr::from_bytes(b"dir\xff"))).unwrap();
+        std::fs::write(d.join(OsStr::from_bytes(b"dir\xff/inner.txt")), b"in").unwrap();
+
+        let shown = names(&d);
+        assert_eq!(shown, vec!["\\xFF\\xFE", "caf\\xE8.txt", "caf\\xE9.txt", "dir\\xFF"]);
+
+        // stat from the shown name finds the real file
+        assert_eq!(listing::stat_entry(&d, "caf\\xE9.txt").unwrap().unwrap().size, 2);
+        // a folder entered by its shown name lists
+        assert_eq!(names(&d.join("dir\\xFF")), vec!["inner.txt"]);
+
+        // copy: the copy keeps the real bytes
+        let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
+        assert!(fileops::transfer(fileops::Transfer::Copy, &[d.join("caf\\xE9.txt")], &out).unwrap());
+        assert_eq!(std::fs::read(out.join(latin)).unwrap(), b"e9");
+
+        // rename keeps the other bytes of the shown form
+        assert!(fileops::rename(&d.join("caf\\xE9.txt"), "caf\\xE9 2.txt").unwrap());
+        assert_eq!(std::fs::read(d.join(OsStr::from_bytes(b"caf\xe9 2.txt"))).unwrap(), b"e9");
+        assert_eq!(std::fs::read(d.join(latin2)).unwrap(), b"e8", "the other name is untouched");
+        // an escape cannot smuggle a slash in
+        assert!(fileops::rename(&d.join("\\xFF\\xFE"), "x\\x2Fy").is_err());
+
+        // delete the shown name: only that file goes
+        assert!(fileops::delete(&[d.join("\\xFF\\xFE")], true).unwrap());
+        assert!(std::fs::symlink_metadata(d.join(ff)).is_err());
+        assert!(std::fs::symlink_metadata(d.join(latin2)).is_ok());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn entries_without_metadata_are_listed_not_dropped() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads anything
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("nometa");
+        let locked = d.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("one"), b"1").unwrap();
+        std::fs::create_dir(locked.join("sub")).unwrap();
+        // read without search: the names can be read, the stat of each fails
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let mut got = Vec::new();
+        let r = listing::list_dir(&locked, 64, &|| false, &mut |b| got.extend(b));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r.unwrap(), 2);
+        got.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(got[0].name.as_ref(), "one");
+        assert_eq!(got[1].name.as_ref(), "sub");
+        assert!(got[1].is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
