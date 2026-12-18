@@ -316,7 +316,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 
 /// How the copy of one file ended.
 #[derive(Debug, PartialEq, Eq)]
-enum Copy {
+enum Outcome {
     Whole,
     /// Copied as far as it read, but the source changed meanwhile (a log being written): a move keeps it.
     Changed,
@@ -325,7 +325,7 @@ enum Copy {
 
 /// Copies one file's bytes, permissions and times; a link as a link. The copy is made under a name
 /// of our own and takes `dst`'s place only once it is whole (and, in a move, on the disk).
-fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Copy> {
+fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Outcome> {
     let md = std::fs::symlink_metadata(src)?;
     if md.file_type().is_symlink() {
         let target = std::fs::read_link(src)?;
@@ -335,7 +335,7 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Copy> {
         if let Some(left) = left {
             run.note(dst, &left);
         }
-        return Ok(Copy::Whole);
+        return Ok(Outcome::Whole);
     }
     // a pipe or a device would block the read, or never end
     if !md.is_file() {
@@ -353,7 +353,7 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Copy> {
     let mut copied: u64 = 0;
     loop {
         if run.cancelled() {
-            return Ok(Copy::Cancelled);
+            return Ok(Outcome::Cancelled);
         }
         // read to the end: what a file holds is what it reads, not its size (/proc, /sys, FUSE; review finding 5)
         let n = match from.read(&mut buf) {
@@ -383,7 +383,8 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Copy> {
     }
     // a move removes the source next: its copy is on the disk first, and a write the disk refuses
     // late (full, removed, I/O error) shows here (audit finding 4)
-    if run.sync {
+    // so does a copy that replaces a file: a power cut right after the rename must not leave an empty file instead of both
+    if run.sync || (run.replace && exists(dst)) {
         match to.sync_all() {
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
             r => r?,
@@ -402,7 +403,7 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<Copy> {
     if let Some(left) = left {
         run.note(dst, &left);
     }
-    Ok(if changed { Copy::Changed } else { Copy::Whole })
+    Ok(if changed { Outcome::Changed } else { Outcome::Whole })
 }
 
 /// Copies `src` (file or folder) to `dst`, merging into a real folder that is there when the item
@@ -428,17 +429,17 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
     // a link in the source is copied as a link (`copy_file`), never followed into a folder
     if !md.is_dir() {
         return match copy_file(src, dst, run) {
-            Ok(Copy::Whole) => {
+            Ok(Outcome::Whole) => {
                 run.copied.push((src.to_path_buf(), dst.to_path_buf(), false));
                 run.step(src);
                 true
             }
-            Ok(Copy::Changed) => {
+            Ok(Outcome::Changed) => {
                 run.note(src, "it changed while it was copied: the copy has what was read, and the source stays");
                 run.step(src);
                 true
             }
-            Ok(Copy::Cancelled) => false,
+            Ok(Outcome::Cancelled) => false,
             Err(e) => {
                 run.fail(src, &e);
                 true
@@ -587,13 +588,10 @@ fn finish_move(run: &mut Run, copied: Copied, dirs: HashSet<PathBuf>) -> bool {
 
 /// Copy or move `sources` into `dest_dir`. Returns like `fileops::transfer_tracked`.
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker) -> anyhow::Result<bool> {
-    std::fs::create_dir_all(dest_dir)?;
-    // the destination and the real folders it is in, by what they are, not by the names given (review findings 1 and 2)
-    let dest_id = id_of(&std::fs::metadata(dest_dir)?);
-    let dest_chain: Vec<Id> = match std::fs::canonicalize(dest_dir) {
-        Ok(real) => real.ancestors().filter_map(|a| std::fs::metadata(a).ok()).map(|m| id_of(&m)).collect(),
-        Err(_) => vec![dest_id],
-    };
+    // the real folders the destination is in (as far as they exist yet), by what they are, not by the names given (review findings 1 and 2)
+    let dest_chain: Vec<Id> = dest_dir.ancestors().find_map(|a| std::fs::canonicalize(a).ok()).map_or_else(Vec::new, |real| {
+        real.ancestors().filter_map(|a| std::fs::metadata(a).ok()).map(|m| id_of(&m)).collect()
+    });
     // A source inside another source (a folder and something in it, from a search result or on
     // the shelf) is moved with it: left in the list, its turn comes after the folder has taken it
     // away and the move fails with "path not found" (issue 2498).
@@ -618,6 +616,9 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             return Err(crate::fileops::IntoOwnFolder { folder: src.clone() }.into());
         }
     }
+    // (only now: a refused folder gets no new folder made inside it)
+    std::fs::create_dir_all(dest_dir)?;
+    let dest_id = id_of(&std::fs::metadata(dest_dir)?);
     // what goes where, and whether it may replace what is there; a copy into its own folder keeps both without asking (Explorer's "- Copy")
     let mut plan: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
@@ -1392,13 +1393,14 @@ mod tests {
         std::fs::create_dir_all(d.join("A/sub")).unwrap();
         std::fs::write(d.join("A/f"), b"x").unwrap();
         std::os::unix::fs::symlink(d.join("A"), d.join("L")).unwrap();
-        for dest in [d.join("L"), d.join("L/sub"), d.join("A/sub/../sub")] {
+        // (destinations not made yet too: nothing is made inside the folder before it is refused)
+        for dest in [d.join("L"), d.join("L/sub"), d.join("A/sub/../sub"), d.join("A/new/sub"), d.join("L/new")] {
             for kind in [Transfer::Copy, Transfer::Move] {
                 let err = transfer(kind, &[d.join("A")], &dest, &tracker()).unwrap_err();
                 assert!(err.downcast_ref::<crate::fileops::IntoOwnFolder>().is_some(), "{dest:?}: {err}");
             }
         }
-        assert!(!d.join("A/A").exists() && !d.join("A/sub/A").exists());
+        assert!(!d.join("A/A").exists() && !d.join("A/sub/A").exists() && !d.join("A/new").exists());
         assert_eq!(std::fs::read(d.join("A/f")).unwrap(), b"x");
         let _ = std::fs::remove_dir_all(&d);
     }
