@@ -109,6 +109,8 @@ pub struct TreeBurst {
 const MAX_PATHS: usize = 2048;
 /// Folders one tree watch may watch: half of the user's inotify limit
 /// (/proc/sys/fs/inotify/max_user_watches), so other programs and the folder views keep the rest.
+/// ponytail: each tree watch takes this cap on its own, so several organizer rules on big trees
+/// can still reach the kernel's limit together (their later folders then fail with ENOSPC).
 fn max_watches() -> usize {
     std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok().and_then(|s| s.trim().parse::<usize>().ok()).map_or(4096, |n| (n / 2).max(1))
 }
@@ -119,7 +121,7 @@ struct Tree {
     root: PathBuf,
     root_wd: i32,
     cap: usize,
-    /// Some folder could not be watched (the cap, the kernel's limit, no permission).
+    /// Part of the tree is not watched because the cap or the kernel's limit was reached.
     partial: bool,
     /// The cap or the kernel's limit was what stopped it (reported as an error at the start).
     exhausted: bool,
@@ -147,8 +149,13 @@ impl Tree {
                 let e = std::io::Error::last_os_error();
                 if e.raw_os_error() != Some(libc::ENOENT) {
                     log::warn!("tree watch {}: {e}", d.display());
-                    self.partial = true;
-                    self.exhausted |= e.raw_os_error() == Some(libc::ENOSPC);
+                    // Only the limit makes the rest of the tree unseen. A folder that cannot be read
+                    // (no permission) stays out: asking for a rescan on every burst would not read it
+                    // either, and the organizer would never get paths again.
+                    if e.raw_os_error() == Some(libc::ENOSPC) {
+                        self.partial = true;
+                        self.exhausted = true;
+                    }
                 }
                 continue;
             }
