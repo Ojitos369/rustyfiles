@@ -51,11 +51,29 @@ fn init() -> anyhow::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Starts the thread that reads `ino` until the returned value is dropped.
+/// Whether the watch was dropped (its eventfd was written), without waiting.
+fn stopped(stop: i32) -> bool {
+    wait_stop(stop, Duration::ZERO)
+}
+
+/// Sleeps up to `d`, or less when the watch is dropped meanwhile; true when it was.
+fn wait_stop(stop: i32, d: Duration) -> bool {
+    if stop < 0 {
+        std::thread::sleep(d);
+        return false;
+    }
+    let mut fd = libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 };
+    let ms = d.as_millis().min(i32::MAX as u128) as i32;
+    unsafe { libc::poll(&mut fd, 1, ms) > 0 && fd.revents != 0 }
+}
+
+/// Starts the thread that reads `ino` until the returned value is dropped. `start` runs first on that
+/// thread with the stop eventfd (to give up early when the watch is dropped meanwhile); what it gives
+/// back in `Ok` is the first burst, gathered with the events that follow.
 fn spawn<S: Default + 'static>(
     ino: OwnedFd,
     debounce: Duration,
-    start: impl FnOnce() -> Result<(), S> + Send + 'static,
+    start: impl FnOnce(i32) -> Result<Option<S>, S> + Send + 'static,
     take: impl FnMut(&mut S, &libc::inotify_event, &[u8]) + Send + 'static,
     emit: impl Fn(S) + Send + 'static,
 ) -> anyhow::Result<Watch> {
@@ -65,11 +83,16 @@ fn spawn<S: Default + 'static>(
     let stop_thread = stop.clone();
     std::thread::Builder::new().name("rf-inotify".into()).spawn(move || {
         // (the slow part of starting, a tree walk, runs here and not on the caller's thread)
-        if let Err(s) = start() {
-            emit(s);
+        let first = start(stop_thread.as_raw_fd());
+        // M4: a watch dropped while it started says nothing more (an organizer rule that is gone showed
+        // the error of its walk), and its watches go with `ino` now
+        if stopped(stop_thread.as_raw_fd()) {
             return;
         }
-        run(ino, stop_thread, debounce, take, emit)
+        match first {
+            Err(s) => emit(s),
+            Ok(first) => run(ino, stop_thread, debounce, first, take, emit),
+        }
     })?;
     Ok(Watch { stop })
 }
@@ -108,7 +131,7 @@ pub fn watch(dir: &Path, debounce: Duration, on_change: impl Fn(Burst) + Send + 
             b.rescan = true;
         }
     };
-    spawn(ino, debounce, || Ok(()), take, on_change)
+    spawn(ino, debounce, |_| Ok(None), take, on_change)
 }
 
 /// What changed below a watched tree in one burst.
@@ -157,11 +180,22 @@ struct Tree {
     /// An overflow asked for a new walk that has not run yet (it runs when the burst goes out).
     walk_due: bool,
     last_walk: Option<Instant>,
+    /// The watch's stop eventfd (-1 in tests without a thread): a walk gives up when it is written.
+    stop: i32,
+    /// A walk gave up because the watch was dropped.
+    stopped: bool,
+    /// During the first walk (L1): when `watch_tree` answered Ok. A file made after that in a folder
+    /// not yet watched has no event; the walk finds it by its time and reports it in `late`.
+    since: Option<std::time::SystemTime>,
+    late: Vec<PathBuf>,
 }
+
+/// A walk looks at the stop eventfd once every this many folders.
+const STOP_EVERY: usize = 32;
 
 impl Tree {
     fn new(fd: i32, root: &Path, cap: usize, limit: Option<usize>) -> Self {
-        Tree { fd, dirs: HashMap::new(), root: root.to_path_buf(), root_wd: -1, cap, limit, partial: false, exhausted: false, dead: false, walk_due: false, last_walk: None }
+        Tree { fd, dirs: HashMap::new(), root: root.to_path_buf(), root_wd: -1, cap, limit, partial: false, exhausted: false, dead: false, walk_due: false, last_walk: None, stop: -1, stopped: false, since: None, late: Vec::new() }
     }
 
     /// Watches `dir` and every folder below it (links are not followed); the files met inside go
@@ -170,7 +204,15 @@ impl Tree {
     fn add(&mut self, dir: &Path, mut found: Option<&mut Vec<PathBuf>>) -> HashSet<i32> {
         let mut met = HashSet::new();
         let mut stack = vec![dir.to_path_buf()];
+        let mut done = 0usize;
         while let Some(d) = stack.pop() {
+            // M4: dropping the watch stops a walk of a big tree too (it went on to the end, holding up
+            // to `cap` watches that a new walk, of the organizer's next rules, needed)
+            if done % STOP_EVERY == 0 && self.stop >= 0 && stopped(self.stop) {
+                self.stopped = true;
+                return met;
+            }
+            done += 1;
             let Ok(c) = std::ffi::CString::new(d.as_os_str().as_bytes()) else { continue };
             // (only the root may be a link to a folder; nothing below it is followed, a folder that
             // turned into a link between its event and this call neither)
@@ -204,12 +246,16 @@ impl Tree {
             // (also corrects the path of a folder renamed while its event was lost)
             self.dirs.insert(wd, d.clone());
             met.insert(wd);
+            // (the root was watched before Ok: what was made in it after that has its event)
+            let since = self.since.filter(|_| d != self.root && changed_since(&d, self.since));
             let Ok(rd) = std::fs::read_dir(&d) else { continue };
             for de in rd.flatten() {
                 if de.file_type().is_ok_and(|t| t.is_dir()) {
                     stack.push(de.path());
                 } else if let Some(f) = found.as_deref_mut() {
                     f.push(de.path());
+                } else if since.is_some() && changed_since(&de.path(), since) {
+                    self.late.push(de.path());
                 }
             }
         }
@@ -224,6 +270,9 @@ impl Tree {
         self.exhausted = false;
         let root = self.root.clone();
         let met = self.add(&root, None);
+        if self.stopped {
+            return;
+        }
         if !self.partial {
             let fd = self.fd;
             self.dirs.retain(|wd, _| {
@@ -262,6 +311,15 @@ impl Tree {
     }
 }
 
+/// Whether `p` (not followed) was changed at `since` or later, by its status time: a file made, moved
+/// in or written. None: never.
+fn changed_since(p: &Path, since: Option<std::time::SystemTime>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(since), Ok(m)) = (since, std::fs::symlink_metadata(p)) else { return false };
+    let at = std::time::UNIX_EPOCH + Duration::new(m.ctime().max(0) as u64, m.ctime_nsec().clamp(0, 999_999_999) as u32);
+    at >= since
+}
+
 /// `dir` and every folder below it watched with inotify (audit finding 10: the organizer's rules
 /// "with subfolders" were never told of a change). One watch per folder, up to half the inotify limit;
 /// new folders are watched as they come, folders moved away are let go.
@@ -280,15 +338,23 @@ fn watch_tree_capped(dir: &Path, debounce: Duration, cap: usize, limit: Option<u
     anyhow::ensure!(root_wd >= 0, "inotify_add_watch {}: {}", dir.display(), std::io::Error::last_os_error());
     let mut t = Tree::new(ino.as_raw_fd(), dir, cap, limit);
     t.root_wd = root_wd;
+    // (a little before now: the kernel stamps files with a coarse clock, a few ms behind)
+    t.since = Some(std::time::SystemTime::now() - Duration::from_millis(50));
     t.dirs.insert(root_wd, dir.to_path_buf());
     let t = Arc::new(Mutex::new((t, HashSet::<PathBuf>::new())));
     let (t_start, t_emit) = (t.clone(), t.clone());
-    let start = move || {
+    let start = move |stop: i32| {
         let mut g = t_start.lock().unwrap();
+        g.0.stop = stop;
         g.0.walk();
+        g.0.since = None;
         // A tree only partly watched would miss changes without saying so: refuse it with a reason
         // the user can act on (the organizer shows it) instead of watching part of it.
-        if g.0.exhausted { Err(TreeBurst { error: Some(g.0.exhausted_error()), ..Default::default() }) } else { Ok(()) }
+        if g.0.exhausted {
+            return Err(TreeBurst { error: Some(g.0.exhausted_error()), ..Default::default() });
+        }
+        let late = std::mem::take(&mut g.0.late);
+        Ok((!late.is_empty()).then(|| TreeBurst { paths: late, ..Default::default() }))
     };
     let take = move |b: &mut TreeBurst, e: &libc::inotify_event, name: &[u8]| {
         let mut g = t.lock().unwrap();
@@ -303,10 +369,16 @@ fn watch_tree_capped(dir: &Path, debounce: Duration, cap: usize, limit: Option<u
             // second: a big tree under steady writes overflowed again during its own walk and walked
             // for ever. Waiting here holds the reader; the kernel keeps the events meanwhile.
             if t.walk_due && !t.dead {
+                // (a dropped watch stops waiting at once, M4)
                 if let Some(left) = t.last_walk.map(|w| WALK_EVERY.saturating_sub(w.elapsed())) {
-                    std::thread::sleep(left);
+                    if wait_stop(t.stop, left) {
+                        return;
+                    }
                 }
                 t.walk();
+                if t.stopped {
+                    return;
+                }
             }
         }
         if b.rescan {
@@ -379,11 +451,12 @@ fn tree_take(t: &mut Tree, seen: &mut HashSet<PathBuf>, b: &mut TreeBurst, e: &l
     }
 }
 
-fn run<S: Default>(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, mut take: impl FnMut(&mut S, &libc::inotify_event, &[u8]), emit: impl Fn(S)) {
+fn run<S: Default>(ino: OwnedFd, stop: Arc<OwnedFd>, debounce: Duration, init: Option<S>, mut take: impl FnMut(&mut S, &libc::inotify_event, &[u8]), emit: impl Fn(S)) {
     let mut buf = vec![0u8; 64 * 1024];
-    let mut state = S::default();
-    let mut first: Option<Instant> = None;
     let mut last = Instant::now();
+    // (a burst given by `start` goes out like one gathered here)
+    let mut first: Option<Instant> = init.is_some().then_some(last);
+    let mut state = init.unwrap_or_default();
     let debounce = debounce.max(Duration::from_millis(10));
     loop {
         // waiting: for ever when nothing is gathered, else until the burst pauses or is due
@@ -721,7 +794,17 @@ mod tests {
             let _ = tx.send(b);
         })
         .unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        // M5: the first walk (of 3 folders, the cap) must be over before the 4th folder comes, or the
+        // walk meets 4 and fails. Events are read only after it: the first burst says it is over.
+        let probe = d.join("probe.txt");
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            std::fs::write(&probe, b"x").unwrap();
+            if rx.recv_timeout(Duration::from_millis(100)).is_ok() || Instant::now() > end {
+                break;
+            }
+        }
+        while rx.recv_timeout(Duration::from_millis(150)).is_ok() {}
         std::fs::create_dir(d.join("c")).unwrap(); // the 4th folder: not watched, the tree is partial
         let b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(b.rescan && b.error.is_none());
@@ -733,6 +816,70 @@ mod tests {
         std::fs::write(&late, b"x").unwrap();
         let (paths, rescan) = gather_tree(&rx, |p| p.contains(&late));
         assert!(!rescan && paths.contains(&late), "{paths:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dropping_the_watch_stops_a_walk_and_its_start_error() {
+        // M4: a walk of a big tree went on to the end after the watch was dropped
+        let d = scratch("tree-stop");
+        for i in 0..200 {
+            std::fs::create_dir_all(d.join(format!("d{i}"))).unwrap();
+        }
+        let ev = unsafe { OwnedFd::from_raw_fd(libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK)) };
+        let ino = init().unwrap();
+        let mut t = Tree::new(ino.as_raw_fd(), &d, 1000, None);
+        t.stop = ev.as_raw_fd();
+        t.walk();
+        assert!(t.stopped && t.dirs.len() <= STOP_EVERY, "{} folders watched", t.dirs.len());
+        // the same walk with nobody stopping it watches all of them
+        let mut t = Tree::new(ino.as_raw_fd(), &d, 1000, None);
+        t.walk();
+        assert!(!t.stopped && t.dirs.len() == 201);
+        // what a start gives after the watch was dropped (the error of a rule that is gone) is not told
+        let (tx, rx) = channel::<TreeBurst>();
+        let w = spawn(
+            init().unwrap(),
+            Duration::from_millis(20),
+            |stop| {
+                let _ = wait_stop(stop, Duration::from_secs(5));
+                Err(TreeBurst { error: Some("too many".into()), ..Default::default() })
+            },
+            |_: &mut TreeBurst, _, _| {},
+            move |b| {
+                let _ = tx.send(b);
+            },
+        )
+        .unwrap();
+        drop(w);
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+        // ... and a dropped watch does not sleep out the wait before its next walk
+        assert!(wait_stop(ev.as_raw_fd(), Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_made_after_ok_before_its_folder_s_watch_is_reported() {
+        // L1: watch_tree answers Ok before the walk; a file made in a subfolder meanwhile had no event
+        let d = scratch("tree-late");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/b/old.txt"), b"x").unwrap();
+        std::fs::write(d.join("root-old.txt"), b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let ino = init().unwrap();
+        let mut t = Tree::new(ino.as_raw_fd(), &d, 100, None);
+        t.since = Some(std::time::SystemTime::now() - Duration::from_millis(50));
+        std::fs::write(d.join("a/b/new.txt"), b"x").unwrap();
+        t.walk();
+        assert_eq!(t.late, vec![d.join("a/b/new.txt")]);
+        // the burst that the start gives goes out through the run loop
+        let (tx, rx) = channel();
+        let w = spawn(init().unwrap(), Duration::from_millis(20), |_| Ok(Some(TreeBurst { paths: vec![PathBuf::from("x")], ..Default::default() })), |_: &mut TreeBurst, _, _| {}, move |b| {
+            let _ = tx.send(b);
+        })
+        .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().paths, vec![PathBuf::from("x")]);
+        drop(w);
         let _ = std::fs::remove_dir_all(&d);
     }
 
