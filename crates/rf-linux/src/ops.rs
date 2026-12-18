@@ -132,6 +132,15 @@ struct Run<'a> {
     sync: bool,
     /// The current item's destination folder: when it lies inside what is copied, it is not copied into itself (review finding 2).
     skip: Option<Id>,
+    /// What the current item brought that was not there before, the outermost of it only: what Undo
+    /// removes (or, of a move, moves back). Merged into, a folder that was there is not in it; its
+    /// new items are (review v3, Undo of a merged copy sent the whole folder to the trash).
+    made: Vec<(PathBuf, PathBuf)>,
+    /// Inside a folder in `made`: what is copied there goes with it.
+    inside_new: bool,
+    /// A move: an item that replaced one is in `made` too (moving it back loses nothing more); in a
+    /// copy it is not, as removing it would remove the only version left of that name.
+    moving: bool,
 }
 
 impl<'a> Run<'a> {
@@ -148,6 +157,9 @@ impl<'a> Run<'a> {
             replace: false,
             sync: false,
             skip: None,
+            made: Vec::new(),
+            inside_new: false,
+            moving: false,
         }
     }
     fn cancelled(&self) -> bool {
@@ -524,9 +536,13 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
     }
     // a link in the source is copied as a link (`copy_file`), never followed into a folder
     if !md.is_dir() {
+        let had = exists(dst);
         return match copy_file(src, dst, run) {
             Ok(Outcome::Whole(st)) => {
                 run.copied.push((src.to_path_buf(), dst.to_path_buf(), Some(st)));
+                if !run.inside_new && (!had || run.moving) {
+                    run.made.push((src.to_path_buf(), dst.to_path_buf()));
+                }
                 run.step(src);
                 true
             }
@@ -564,8 +580,10 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
             // all of it is on the disk before the old item goes, in a copy too: a power cut right after
             // must not leave empty files instead of both (review v3 H3)
             let sync = std::mem::replace(&mut run.sync, true);
+            let inside = std::mem::replace(&mut run.inside_new, true);
             let r = copy_dir_into(src, part.path(), &md, run, true);
             run.sync = sync;
+            run.inside_new = inside;
             if !r {
                 return false;
             }
@@ -580,6 +598,9 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
                     Ok(left) => {
                         if let Some(parent) = dst.parent() {
                             let _ = sync_dir(parent);
+                        }
+                        if !run.inside_new && run.moving {
+                            run.made.push((src.to_path_buf(), dst.to_path_buf()));
                         }
                         // the folders made inside it, and what was copied there, are now under `dst`
                         let inside: Vec<PathBuf> = run.dirs.iter().filter(|d| d.starts_with(part.path())).cloned().collect();
@@ -609,7 +630,13 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
                 run.fail(dst, &e);
                 return true;
             }
-            copy_dir_into(src, dst, &md, run, true)
+            if !run.inside_new {
+                run.made.push((src.to_path_buf(), dst.to_path_buf()));
+            }
+            let inside = std::mem::replace(&mut run.inside_new, true);
+            let r = copy_dir_into(src, dst, &md, run, true);
+            run.inside_new = inside;
+            r
         }
         Err(e) => {
             run.fail(dst, &e);
@@ -822,6 +849,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     let meter = Meter::default();
     let mut run = Run::new(tracker, &meter);
     run.sync = kind == Transfer::Move;
+    run.moving = kind == Transfer::Move;
     tracker.bytes.set(0, 0);
     (tracker.on_progress)(1, 0, None);
 
@@ -852,7 +880,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     }
 
     // the items copied whole, with what each brought over: a move removes their sources once the walk has stopped
-    let mut whole: Vec<(PathBuf, PathBuf, Copied, HashSet<PathBuf>)> = Vec::new();
+    let mut whole: Vec<(Vec<(PathBuf, PathBuf)>, Copied, HashSet<PathBuf>)> = Vec::new();
     let stop = AtomicBool::new(false);
     let finished = std::thread::scope(|s| {
         // the totals for the bar, measured beside the copy (audit finding 11), until the copy ends
@@ -876,6 +904,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 let before = run.errors.len();
                 run.copied.clear();
                 run.dirs.clear();
+                run.made.clear();
                 run.replace = *replace;
                 run.skip = None;
                 if !copy_tree(src, dst, &mut run) {
@@ -883,7 +912,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 }
                 // only what arrived whole is undone or has its source removed (review finding 3)
                 if run.errors.len() == before {
-                    whole.push((src.clone(), dst.clone(), std::mem::take(&mut run.copied), std::mem::take(&mut run.dirs)));
+                    whole.push((std::mem::take(&mut run.made), std::mem::take(&mut run.copied), std::mem::take(&mut run.dirs)));
                 }
             }
             true
@@ -893,11 +922,13 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
         r
     });
     // (after a cancel too: the items that arrived whole before it are a move that is done)
-    for (src, dst, copied, dirs) in whole {
+    for (made, copied, dirs) in whole {
         if kind == Transfer::Move && !finish_move(&mut run, copied, dirs) {
             continue;
         }
-        tracker.results.lock().unwrap().push((src, dst));
+        // of a move, only what left its source: moving back a copy whose source stayed (it changed) would put the older version over it
+        let undo = made.into_iter().filter(|(src, _)| kind == Transfer::Copy || !exists(src));
+        tracker.results.lock().unwrap().extend(undo);
     }
     if !finished {
         return Ok(false);
@@ -1788,6 +1819,42 @@ mod tests {
         assert!(transfer(Transfer::Copy, &[d.join("src/x")], &d.join("to"), &t).unwrap());
         assert_eq!(std::fs::read(d.join("to/x/in/f")).unwrap(), b"data");
         assert!(std::fs::read_dir(d.join("to")).unwrap().all(|e| !is_work_name(&e.unwrap().file_name().to_string_lossy())));
+    }
+
+
+    /// Review v3, Undo: a copy merged into a folder that was there recorded that folder, and Undo
+    /// sent all of it to the trash, the files it held before too. Now only the new items are recorded.
+    #[test]
+    fn undo_of_a_merged_copy_removes_only_what_it_made() {
+        let d = scratch("undo-merge");
+        std::fs::create_dir_all(d.join("src/x/s")).unwrap();
+        std::fs::write(d.join("src/x/f"), b"1").unwrap();
+        std::fs::write(d.join("src/x/s/g"), b"2").unwrap();
+        std::fs::write(d.join("src/x/same"), b"3").unwrap();
+        std::fs::create_dir_all(d.join("to/x")).unwrap();
+        std::fs::write(d.join("to/x/mine"), b"own").unwrap();
+        std::fs::write(d.join("to/x/same"), b"old").unwrap();
+        let t = tracker();
+        assert!(transfer(Transfer::Copy, &[d.join("src/x")], &d.join("to"), &t).unwrap());
+        let mut got = t.results.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(got, vec![(d.join("src/x/f"), d.join("to/x/f")), (d.join("src/x/s"), d.join("to/x/s"))]);
+        // what Undo of a copy does with them (undo.rs: each destination to the trash)
+        for (_, dst) in &got {
+            remove_any(dst).unwrap();
+        }
+        assert_eq!(std::fs::read(d.join("to/x/mine")).unwrap(), b"own", "the folder's own file stays");
+        assert_eq!(std::fs::read(d.join("to/x/same")).unwrap(), b"3", "a replaced file is not removed by Undo");
+
+        // a move records the same, with the replaced file, and each pair moves back to its own folder
+        let m = scratch("undo-merge-move");
+        std::fs::create_dir_all(m.join("src/x/s")).unwrap();
+        std::fs::write(m.join("src/x/s/g"), b"2").unwrap();
+        std::fs::create_dir_all(m.join("to/x")).unwrap();
+        std::fs::write(m.join("to/x/mine"), b"own").unwrap();
+        let t = tracker();
+        assert!(transfer(Transfer::Move, &[m.join("src/x")], &m.join("to"), &t).unwrap());
+        assert_eq!(*t.results.lock().unwrap(), vec![(m.join("src/x/s"), m.join("to/x/s"))]);
     }
 
 }
