@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=rustyfiles
+GenericName=File Manager
+Comment=Fast file manager
+Exec=rustyfiles %U
+Icon=rustyfiles
+Terminal=false
+MimeType=inode/directory;
+Categories=System;FileManager;
+StartupNotify=true
