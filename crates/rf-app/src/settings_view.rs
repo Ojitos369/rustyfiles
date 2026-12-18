@@ -567,6 +567,8 @@ pub fn open_page(page: Page, cx: &mut App) {
 
 /// Opens a place of Settings. A category with one sub-page opens that sub-page (it has no list of cards).
 pub fn open_place(place: Place, cx: &mut App) {
+    // a page that is Windows' own (`--settings=dock`, `directlook`, a name nobody knows) is not shown on Linux: General opens
+    let place = if place.sub.is_some_and(nav::hidden_here) || nav::subs(place.cat).is_empty() { Place::cat(Cat::General) } else { place };
     let subs = nav::subs(place.cat);
     let place = match place.sub {
         None if subs.len() == 1 => Place::sub(subs[0].sub),
@@ -940,6 +942,14 @@ const WINDOWS_ONLY: &[&str] = &[
     "Hızlı Geri Dönüşüm Kutusu",
     "HyperGlass ayarları",
     "WSL'e kopyalarken indirme işaretini bırakma",
+    "Dosya Gezgini'nin ölçüleri",
+    "Kompakt menüler",
+    "Komut çubuğu yalnızca listenin üstünde",
+    // the Open / Save windows of other programs are the Windows DLL's
+    "Aç / Kaydet penceresinde de HyperGlass",
+    "Aç / Kaydet penceresinde kenar çubuğu açık",
+    "Aç / Kaydet penceresinin konumu",
+    "Windows'un Aç / Kaydet penceresini alan programlar",
 ];
 
 fn windows_only(title: &str) -> bool {
@@ -1068,6 +1078,9 @@ fn disk_kinds(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
 
 /// A card that opens to show `children` (state kept per `key`).
 fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
+    if !cfg!(windows) && windows_only(title) {
+        return div().absolute().into_any_element();
+    }
     let open = ui(cx).open.contains(key);
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
@@ -1109,6 +1122,9 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
 
 /// A child row inside an expander (no icon, indented like Files).
 pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
+    if !cfg!(windows) && windows_only(title) {
+        return div().absolute().into_any_element();
+    }
     note_setting(title, desc);
     let row = h_flex()
         .min_h(px(48.))
@@ -1285,7 +1301,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 .h(px(36.))
                 .when(!strip, |d| d.px_3())
                 .when(strip, |d| {
-                    let tip: SharedString = crate::i18n::t(label).into();
+                    let tip: SharedString = crate::i18n::t(nav::cat_label(label)).into();
                     d.justify_center().tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                 })
                 .gap_3()
@@ -1332,7 +1348,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     if page_shown && page == Some(Page::Ferry) {
         crate::ferry::page_seen(window.window_handle(), cx);
     }
-    let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
+    let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(nav::cat_label(c.2))).unwrap_or_default();
     let mut path: Option<AnyElement> = None;
     let (title, body): (String, Vec<AnyElement>) = if page_shown {
         match at.sub {
@@ -1487,7 +1503,8 @@ fn mark_found(title: String, window: &mut Window, cx: &mut App) {
 /// "İlgili ayarlar" at the end of a sub-page (`settings_related`): each a row with the setting's title and where it is; a click
 /// opens that sub-page with the row marked.
 fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
-    let links = crate::settings_related::related(sub);
+    // (never a link to a page that is hidden here)
+    let links: Vec<(Sub, &'static str)> = crate::settings_related::related(sub).iter().copied().filter(|(to, _)| !nav::hidden_here(*to)).collect();
     if links.is_empty() {
         return Vec::new();
     }
@@ -1627,7 +1644,7 @@ fn confirm_reset_all(window: &mut Window, cx: &mut App) {
 /// "Dosyalar › Arşivler": where a sub-page is, for a search result.
 fn path_text(sub: Sub) -> String {
     let info = nav::info(sub);
-    let cat = nav::CATS.iter().find(|c| c.0 == info.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
+    let cat = nav::CATS.iter().find(|c| c.0 == info.cat).map(|c| crate::i18n::t(nav::cat_label(c.2))).unwrap_or_default();
     if nav::subs(info.cat).len() > 1 { format!("{cat} › {}", crate::i18n::t(info.shown_name())) } else { cat.to_string() }
 }
 
@@ -6466,7 +6483,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ));
     // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
-    for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
+    for (i, (app, dir)) in s.dialog_folders.iter().enumerate().filter(|_| cfg!(windows)) {
         let key = app.clone();
         out.push(card(
             p,
@@ -6935,6 +6952,8 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
         }
         let r = match kind {
             0 => pick(owner, &title, Pick::File { filters: &f(&images) }),
+            // (on Linux a program has no extension: every file is offered)
+            1 | 4 | 5 | 6 if cfg!(not(windows)) => pick(owner, &title, Pick::File { filters: &[] }),
             1 | 4 | 5 | 6 => pick(owner, &title, Pick::File { filters: &f(&exe) }),
             7 => pick(owner, &title, Pick::File { filters: &[("QuickLook", "QuickLook.exe")] }),
             2 => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "rustyfiles-ayarlar.toml" }),

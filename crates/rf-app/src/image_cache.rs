@@ -1350,6 +1350,8 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    // the folder icon is written through the Windows shell (desktop.ini): the Linux build has no such thing
+    #[cfg(windows)]
     #[test]
     fn custom_folder_icon_on_disk_respects_attributes_and_real_icons() {
         let root = std::env::temp_dir().join(format!(

@@ -2937,6 +2937,16 @@ impl Settings {
 
     /// Brings settings written by older versions up to date.
     fn migrate(&mut self) {
+        // an older or imported file from Windows may switch on what Linux has no switch for: the classic Windows menu (it would
+        // leave the right click without a menu), the File Explorer look and HyperGlass
+        if cfg!(not(windows)) {
+            self.menu.always_classic = false;
+            self.menu.shift_classic = false;
+            self.windows_file_explorer_theme = false;
+            if self.backdrop == BackdropPref::Glass {
+                self.backdrop = BackdropPref::Solid;
+            }
+        }
         // older files: "restore_session = false" means "start with a new tab"
         if !self.restore_session && self.startup == StartupPref::Continue {
             self.startup = StartupPref::NewTab;

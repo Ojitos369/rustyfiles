@@ -3458,4 +3458,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Klasörler (ve dosya yöneticisi isteyen programlar) rustyfiles ile açılır. Yalnızca bu kullanıcı için (xdg-mime); istediğiniz an geri alınır.", "Folders (and programs that ask for a file manager) open in rustyfiles. For this user only (xdg-mime); undone whenever you want."),
     ("Otomatik: sistemin varsayılan metin düzenleyicisi", "Automatic: the system's default text editor"),
     ("Otomatik: $TERMINAL, yoksa kurulu ilk terminal", "Automatic: $TERMINAL, else the first terminal installed"),
+    ("Sistem ve kabuk", "System and shell"),
+    ("Masaüstü ile bütünleşme", "Desktop integration"),
+    ("Diğer programların \"Klasörde göster\" komutu ve klasör bağlantıları", "Other programs' \"Show in folder\" command and folder links"),
 ];

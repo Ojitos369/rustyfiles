@@ -61,7 +61,10 @@ pub struct Facts {
 
 /// Whether a tip is answered already (either way) or what it offers is on already.
 fn settled(t: Tip, s: &Settings, f: &Facts) -> bool {
-    s.tips_done.iter().any(|d| d == t.key())
+    // (what only Windows has is never offered elsewhere: the Explorer windows, Win+E, the Dock, the archives' Default apps page and
+    // the administrator helper)
+    (!cfg!(windows) && !matches!(t, Tip::Background))
+        || s.tips_done.iter().any(|d| d == t.key())
         || match t {
             Tip::FileManager => f.file_manager,
             Tip::CatchExplorer => s.catch_explorer_windows,
@@ -121,6 +124,7 @@ pub fn answered(t: Tip, s: &mut Settings, now_ms: i64) {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
     use super::{DAY_MS, Facts, Tip, answered, due, note_wanted};
     use crate::settings::Settings;
 
@@ -148,6 +152,8 @@ mod tests {
         Facts { now_ms, ..Default::default() }
     }
 
+    // (the tips are Windows' own: nothing is offered elsewhere but running in the background)
+    #[cfg(windows)]
     #[test]
     fn nothing_on_the_first_days_and_the_file_manager_first() {
         assert_eq!(due(&used_for(0, 3), &at(NOW)), None, "a new install has Quick setup, no tip");
@@ -161,6 +167,8 @@ mod tests {
         assert_eq!(due(&s, &f), None, "everything is on");
     }
 
+    // (the tips are Windows' own: nothing is offered elsewhere but running in the background)
+    #[cfg(windows)]
     #[test]
     fn a_tip_comes_once_and_the_next_waits_a_day() {
         let mut s = used_for(5, 20);
@@ -170,6 +178,8 @@ mod tests {
         assert_eq!(due(&s, &at(NOW + DAY_MS)), Some(Tip::Dock), "the file manager is not offered again");
     }
 
+    // (the tips are Windows' own: nothing is offered elsewhere but running in the background)
+    #[cfg(windows)]
     #[test]
     fn a_tip_asked_for_on_screen_comes_first_but_never_beside_another_strip_or_a_copy() {
         let mut s = used_for(5, 20);
@@ -184,6 +194,8 @@ mod tests {
         assert!(s.tips_waiting.is_empty(), "an answered tip is not asked for again");
     }
 
+    // (the tips are Windows' own: nothing is offered elsewhere but running in the background)
+    #[cfg(windows)]
     #[test]
     fn quick_setup_open_keeps_the_dated_tips_away_and_the_switch_keeps_all_away() {
         let mut s = used_for(5, 20);
@@ -288,7 +300,7 @@ impl Item {
             Item::FileManager => (
                 L::AppWindow,
                 t!("Klasörler rustyfiles'ta açılsın"),
-                t!("Win+E, masaüstündeki klasörler ve diğer programların \"Klasörde göster\" komutu"),
+                if cfg!(windows) { t!("Win+E, masaüstündeki klasörler ve diğer programların \"Klasörde göster\" komutu") } else { t!("Diğer programların \"Klasörde göster\" komutu ve klasör bağlantıları") },
             ),
             Item::CatchExplorer => (
                 L::ExternalLink,
@@ -304,7 +316,7 @@ impl Item {
             ),
             Item::Dialogs => (L::FolderOpen, t!("Aç / Kaydet pencereleri"), t!("Diğer programların dosya açma ve kaydetme pencereleri rustyfiles ile açılır")),
             Item::Background => (L::Zap, t!("Arka planda çalış"), t!("Pencere kapanınca da hazır bekler; klasörler birkaç kat hızlı açılır")),
-            Item::StartWithWindows => (L::Power, t!("Windows ile başlat"), t!("Oturum açılınca arka planda başlar")),
+            Item::StartWithWindows => (L::Power, if cfg!(windows) { t!("Windows ile başlat") } else { t!("Oturum açıldığında rustyfiles'ı aç") }, t!("Oturum açılınca arka planda başlar")),
             Item::Admin => (
                 L::ShieldCheck,
                 t!("Yönetici izni gereken özellikler"),
@@ -315,6 +327,10 @@ impl Item {
 
     /// Shown at all: the dialogs need their DLL beside the program, the administrator switch a feature that uses it.
     fn offered(self, n: &Now) -> bool {
+        // (on Linux: the default file manager, running in the background and starting at sign-in; the rest is Windows')
+        if !cfg!(windows) && !matches!(self, Item::FileManager | Item::Background | Item::StartWithWindows) {
+            return false;
+        }
         match self {
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
             Item::Admin => crate::admin_helper::OFFERED || n.admin,

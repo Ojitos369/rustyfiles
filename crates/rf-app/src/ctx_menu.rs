@@ -166,7 +166,8 @@ impl FolderView {
         // Shift held: our menu with every command (issue 833: the settings promised that, and Shift opened Windows' classic menu
         // instead), or the classic menu by Settings › Menu › "Shift+right-click opens Windows' classic menu"; always, by the other setting
         let menu_set = &cx.global::<crate::settings::Settings>().menu;
-        if (shift && menu_set.shift_classic) || menu_set.always_classic {
+        // (Windows' classic menu does not exist elsewhere: an imported setting for it must not leave the right click without a menu)
+        if cfg!(windows) && ((shift && menu_set.shift_classic) || menu_set.always_classic) {
             self.show_native_menu(background, window, cx);
             return;
         }
@@ -2052,8 +2053,13 @@ pub(crate) fn open_terminal(d: PathBuf) {
         return;
     }
     std::thread::spawn(move || {
-        if can_open_terminal(&d) {
-            let _ = rf_win::shell::open_terminal(&d);
+        if can_open_terminal(&d)
+            && let Err(e) = rf_win::shell::open_terminal(&d)
+        {
+            log::warn!("terminal: {e:#}");
+            // (a terminal that cannot start is said, not dropped: on Linux it is the one the setting names)
+            #[cfg(not(windows))]
+            tell_failure(t!("Terminalde aç").to_string(), format!("{e:#}"));
         }
     });
 }

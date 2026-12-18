@@ -114,6 +114,8 @@ impl SubInfo {
         match (self.sub, crate::settings::dock_on_right()) {
             (Sub::DockLeft, true) => "Dock: üst ada",
             (Sub::DockRight, true) => "Dock: alt ada",
+            // (on Linux this page holds the default file manager only: nothing of Windows' shell)
+            (Sub::Integration, _) if !cfg!(windows) => "Masaüstü ile bütünleşme",
             _ => self.name,
         }
     }
@@ -183,6 +185,11 @@ pub fn info(sub: Sub) -> &'static SubInfo {
 /// The category a sub-page is in.
 pub fn cat_of(sub: Sub) -> Cat {
     info(sub).cat
+}
+
+/// A category's name as shown: "Dock and shell" is, on Linux, the page of the desktop integration alone.
+pub fn cat_label(label: &'static str) -> &'static str {
+    if !cfg!(windows) && label == "Dock ve kabuk" { "Sistem ve kabuk" } else { label }
 }
 
 /// A category's sub-pages that are ready, in order.
