@@ -170,7 +170,7 @@ pub fn sync(cx: &mut App) {
         };
         if w.tree {
             match rf_win::tree_watch::watch_tree(&w.folder, SETTLE, move |c| {
-                // Linux walks the tree on the watch's own thread (H1), so a tree too big for inotify
+                // Linux walks the tree on the watch's own thread, so a tree too big for inotify
                 // is told here, later; it waits for the interface thread, which a message wakes
                 #[cfg(not(windows))]
                 {
@@ -202,7 +202,7 @@ pub fn sync(cx: &mut App) {
 static TREE_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn on_msg(msg: Msg, cx: &mut App) {
-    // once per message and session, in the Status Center (M6: it only went to the log)
+    // once per message and session, in the Status Center (it only went to the log)
     #[cfg(not(windows))]
     {
         static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());

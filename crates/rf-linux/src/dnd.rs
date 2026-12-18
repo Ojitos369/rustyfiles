@@ -223,7 +223,7 @@ pub fn drag_out(_owner: isize, _ui_thread: u32, paths: &[PathBuf]) -> anyhow::Re
     if paths.is_empty() {
         return Ok(DropEffect(DROPEFFECT_NONE));
     }
-    // the real bytes go into the URIs, not the shown `\xNN` names (H2)
+    // the real bytes go into the URIs, not the shown `\xNN` names
     run_xdnd_drag(DragPayload::Ready(crate::listing::real_paths(paths)), false)
 }
 

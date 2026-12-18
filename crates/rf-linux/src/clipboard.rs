@@ -62,7 +62,7 @@ pub fn sequence() -> u32 {
 }
 
 pub fn set_files(_owner: isize, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
-    // the real bytes go into the URIs, not the shown `\xNN` names (H2)
+    // the real bytes go into the URIs, not the shown `\xNN` names
     let paths = crate::listing::real_paths(paths);
     call(move |w| w.set(Ours::Files(paths, kind)))?
 }

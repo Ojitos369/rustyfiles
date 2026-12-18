@@ -1798,7 +1798,7 @@ pub mod fileops {
         let old_name = path.file_name().ok_or_else(|| anyhow::anyhow!("path has no file name: {}", path.display()))?;
         // A name that is not UTF-8 is edited in its shown form, so its `\xNN` escapes stay the same
         // bytes. Only then is the new name decoded: renaming a UTF-8 name to `regex\x41.txt` keeps
-        // that text as typed (M1). A decoded name never holds a slash or NUL, nor is `.` or `..`.
+        // that text as typed. A decoded name never holds a slash or NUL, nor is `.` or `..`.
         let new_os: std::ffi::OsString = match old_name.to_str() {
             None => crate::listing::unescape(new_name).unwrap_or_else(|| new_name.into()),
             Some(_) => new_name.into(),
@@ -1813,7 +1813,7 @@ pub mod fileops {
         }
         let same_case_insensitive_entry = || -> bool {
             use std::os::unix::fs::MetadataExt;
-            // both in the shown form (L8: the old name was lossy and the new one escaped)
+            // both in the shown form (the old name was lossy and the new one escaped)
             let (old_s, new_s) = (crate::listing::display_name(old_name), crate::listing::display_name(&new_os));
             if old_s.to_lowercase() != new_s.to_lowercase() {
                 return false;
@@ -1863,7 +1863,7 @@ pub mod fileops {
         }
     }
     pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-        // (a folder with a name that is not UTF-8 comes as its shown name: H2)
+        // (a folder with a name that is not UTF-8 comes as its shown name)
         let dir = &crate::listing::resolve(dir);
         // Match rf_win::fileops::unique_name (ext carries its leading '.', e.g. ".png"), while
         // still accepting a bare extension like "txt" from local callers.
@@ -2898,7 +2898,7 @@ pub mod listing {
     /// The name shown for a file name (audit finding 7). A valid UTF-8 name is itself; in a name
     /// that is not, every byte that does not decode becomes `\xNN` and a backslash of the name
     /// becomes `\x5C`, so two names that are not UTF-8 never show the same (the lossy conversion
-    /// made every bad byte U+FFFD; M1: a literal `\x41` in such a name was decoded too) and
+    /// made every bad byte U+FFFD; a literal `\x41` in such a name was decoded too) and
     /// [`resolve`] can turn the shown name back into the real bytes when the file is operated on.
     /// What is left: a valid UTF-8 name that holds the text `\xFF` shows the same as the name with
     /// the byte 0xFF there; [`resolve`] then takes the one literally written, when it exists.
@@ -2956,7 +2956,7 @@ pub mod listing {
     /// The real path for a path built from shown names (audit finding 7): each component that does
     /// not exist as written but does once its `\xNN` escapes are decoded is taken decoded. A path
     /// that already holds the real bytes comes back as it is.
-    /// A decoded component that holds a slash or NUL, or is `.` or `..`, is never taken (M2: a typed
+    /// A decoded component that holds a slash or NUL, or is `.` or `..`, is never taken (a typed
     /// `\x2E\x2E` must not climb out of the folder).
     /// ponytail: a folder holding both a file literally named `a\xFF` (valid UTF-8) and one named
     /// `a` + byte 0xFF shows both as `a\xFF`, and the literal one wins; escaping the backslash of
@@ -2993,7 +2993,7 @@ pub mod listing {
         !b.is_empty() && b != b"." && b != b".." && !b.iter().any(|&c| c == b'/' || c == 0)
     }
 
-    /// [`resolve`] for each path (H2: the clipboard, a drag and "open with" got the shown names and
+    /// [`resolve`] for each path (the clipboard, a drag and "open with" got the shown names and
     /// other programs found no such file).
     pub fn real_paths(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
         paths.iter().map(|p| resolve(p)).collect()
@@ -3097,7 +3097,7 @@ pub mod listing {
         if unreadable > 0 || no_meta > 0 {
             let note = format!("{}: {unreadable} entries could not be read, {no_meta} shown without size or dates", dir.display());
             log::warn!("list {note}");
-            crate::notices::push(note);
+            crate::notices::push(dir, note);
         }
         Ok(total)
     }
@@ -4670,6 +4670,7 @@ pub mod shell {
 
         #[test]
         fn open_terminal_starts_it_in_the_folder() {
+            use std::os::unix::ffi::OsStrExt;
             let d = scratch("terminal");
             let dir = d.join("work");
             std::fs::create_dir_all(&dir).unwrap();
@@ -4680,15 +4681,26 @@ pub mod shell {
             let old = std::env::var_os("TERMINAL");
             // SAFETY: this test is the only one that sets TERMINAL, and it puts back what was there before it ends
             unsafe { std::env::set_var("TERMINAL", &script) };
-            open_terminal(&dir).unwrap();
-            let mut text = String::new();
-            for _ in 0..200 {
-                if let Ok(t) = std::fs::read_to_string(&mark) {
-                    text = t;
-                    break;
+            let wait_mark = || {
+                for _ in 0..200 {
+                    if let Ok(t) = std::fs::read(&mark) {
+                        if !t.is_empty() {
+                            return t;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+                Vec::new()
+            };
+            // a folder whose name is not UTF-8, given by its shown name, opens the real one
+            let raw = d.join(std::ffi::OsStr::from_bytes(b"raw\xff"));
+            std::fs::create_dir_all(&raw).unwrap();
+            open_terminal(&d.join("raw\\xFF")).unwrap();
+            let got = wait_mark();
+            assert!(got.windows(4).any(|w| w == b"raw\xff"), "{:?}", String::from_utf8_lossy(&got));
+            std::fs::remove_file(&mark).unwrap();
+            open_terminal(&dir).unwrap();
+            let text = String::from_utf8(wait_mark()).unwrap();
             unsafe {
                 match old {
                     Some(v) => std::env::set_var("TERMINAL", v),
@@ -5012,20 +5024,29 @@ pub mod toast_post {
     }
 }
 
-/// What a listing or a search could not see (M6: it only went to the log), until the interface
-/// shows it. The same text waits once; the interface says each one once per session.
+/// What a listing or a search could not see (it only went to the log), by folder, until the view
+/// of that folder shows it. Listings of other parts (the sidebar tree, a prefetch) wait here too
+/// and are not shown in an unrelated view.
 pub mod notices {
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
-    static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    pub fn push(note: String) {
+    static QUEUE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    pub fn push(dir: &Path, note: String) {
         let mut q = QUEUE.lock().unwrap();
-        // (bounded: background listings nobody shows must not grow it for ever)
-        if q.len() < 32 && !q.contains(&note) {
-            q.push(note);
+        q.retain(|(d, _)| d != dir);
+        // (bounded: the oldest of the listings nobody shows goes first)
+        if q.len() >= 32 {
+            q.remove(0);
         }
+        q.push((dir.to_path_buf(), note));
     }
-    pub fn take() -> Vec<String> {
-        std::mem::take(&mut *QUEUE.lock().unwrap())
+    /// The notes for `dir` (a shown or a real path), taken out of the queue.
+    pub fn take_for(dir: &Path) -> Vec<String> {
+        let dir = crate::listing::resolve(dir);
+        let mut q = QUEUE.lock().unwrap();
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *q).into_iter().partition(|(d, _)| *d == dir);
+        *q = rest;
+        mine.into_iter().map(|(_, n)| n).collect()
     }
 }
 
@@ -5040,7 +5061,7 @@ pub mod tree_watch {
         pub paths: Vec<PathBuf>,
         pub rescan: bool,
         /// Linux only: the tree could not be watched (too many folders for inotify). It comes after
-        /// `watch_tree` answered Ok, because the tree is walked on the watch's thread (H1).
+        /// `watch_tree` answered Ok, because the tree is walked on the watch's thread.
         pub error: Option<String>,
     }
 
@@ -5106,7 +5127,7 @@ pub mod watch {
     pub fn watch_dir_tree(dir: &Path, debounce: Duration, on_change: impl Fn() + Send + Sync + 'static) -> anyhow::Result<DirWatch> {
         watch_dir(dir, debounce, on_change)
     }
-    // (crate::inotify::watch turns a shown name back into the real one: H2)
+    // (crate::inotify::watch turns a shown name back into the real one)
     pub fn watch_dir_changes(dir: &Path, debounce: Duration, on_change: impl Fn(Changes) + Send + Sync + 'static) -> anyhow::Result<DirWatch> {
         Ok(DirWatch(crate::inotify::watch(dir, debounce, move |b| on_change(Changes { names: b.names, rescan: b.rescan }))?))
     }
@@ -5302,7 +5323,7 @@ mod odd_name_tests {
 
     #[test]
     fn a_literal_escape_beside_a_bad_byte_stays_distinct_and_reachable() {
-        // M1: `a\x41` (the text) + byte 0xFF was shown `a\x41\xFF`, decoded to `aA` + 0xFF, and was
+        // `a\x41` (the text) + byte 0xFF was shown `a\x41\xFF`, decoded to `aA` + 0xFF, and was
         // reachable by no name; now its backslash shows as \x5C
         let d = scratch("collide");
         let lit = OsStr::from_bytes(b"a\\x41\xff");
@@ -5318,7 +5339,7 @@ mod odd_name_tests {
         std::fs::write(d.join("b\\xFF"), b"utf8").unwrap();
         std::fs::write(d.join(OsStr::from_bytes(b"b\xff")), b"byte").unwrap();
         assert_eq!(std::fs::read(listing::resolve(&d.join("b\\xFF"))).unwrap(), b"utf8");
-        // a decoded component never climbs out nor splits (M2)
+        // a decoded component never climbs out nor splits
         std::fs::create_dir(d.join("sub")).unwrap();
         assert_eq!(listing::resolve(&d.join("sub").join("\\x2E\\x2E")), d.join("sub").join("\\x2E\\x2E"));
         std::fs::create_dir_all(d.join("x/y")).unwrap();
@@ -5374,7 +5395,7 @@ mod odd_name_tests {
 
     #[test]
     fn every_path_taking_call_finds_a_folder_by_its_shown_name() {
-        // H2: these got the shown `\xNN` name and failed (ENOENT) or handed it to other programs
+        // these got the shown `\xNN` name and failed (ENOENT) or handed it to other programs
         let d = scratch("real-paths");
         let real = d.join(OsStr::from_bytes(b"dir\xff"));
         std::fs::create_dir(&real).unwrap();
@@ -5423,8 +5444,8 @@ mod odd_name_tests {
         let r = listing::list_dir(&locked, 64, &|| false, &mut |b| got.extend(b));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(r.unwrap(), 2);
-        // and the person is told, not only the log (M6)
-        let notes = crate::notices::take();
+        // and the person is told, not only the log
+        let notes = crate::notices::take_for(&locked);
         assert!(notes.iter().any(|n| n.contains("rf-odd-nometa") && n.contains("2 shown without size")), "{notes:?}");
         got.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(got[0].name.as_ref(), "one");

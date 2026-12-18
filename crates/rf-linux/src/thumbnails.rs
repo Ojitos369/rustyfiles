@@ -387,7 +387,7 @@ pub(crate) fn split_args(s: &str) -> Vec<String> {
 
 /// The file's own picture at about `size` px (the longest side), or `None` when it has none we can make.
 pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
-    // (a name that is not UTF-8 comes as its shown name: H2)
+    // (a name that is not UTF-8 comes as its shown name)
     thumbnail_in(&cache_root()?, &crate::listing::resolve(path), size)
 }
 

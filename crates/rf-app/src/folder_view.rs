@@ -4081,12 +4081,17 @@ impl FolderView {
                 Msg::Done(r) => {
                     done = true;
                     self.loading = false;
-                    // Linux: a listing or a search that could not read everything says so, once per
-                    // folder and session, in the Status Center (M6: it only went to the log)
+                    // Linux: a listing or a search of this view that could not read everything says
+                    // so, once per folder and session, in the Status Center (it only went to the log)
                     #[cfg(not(windows))]
                     {
                         static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-                        for note in rf_win::notices::take() {
+                        let here = match self.location() {
+                            Location::Path(p) => Some(p.clone()),
+                            Location::Search { root, .. } => Some(root.clone()),
+                            _ => None,
+                        };
+                        for note in here.map(|h| rf_win::notices::take_for(&h)).unwrap_or_default() {
                             if TOLD.lock().unwrap().contains(&note) {
                                 continue;
                             }

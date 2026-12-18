@@ -64,7 +64,7 @@ fn spawn<S: Default + 'static>(
     let stop = Arc::new(unsafe { OwnedFd::from_raw_fd(ev) });
     let stop_thread = stop.clone();
     std::thread::Builder::new().name("rf-inotify".into()).spawn(move || {
-        // (the slow part of starting, a tree walk, runs here and not on the caller's thread: H1)
+        // (the slow part of starting, a tree walk, runs here and not on the caller's thread)
         if let Err(s) = start() {
             emit(s);
             return;
@@ -75,7 +75,7 @@ fn spawn<S: Default + 'static>(
 }
 
 pub fn watch(dir: &Path, debounce: Duration, on_change: impl Fn(Burst) + Send + 'static) -> anyhow::Result<Watch> {
-    // a folder whose name is not UTF-8 comes as its shown name (H2: the watch failed with ENOENT)
+    // a folder whose name is not UTF-8 comes as its shown name (the watch failed with ENOENT)
     let dir = &crate::listing::resolve(dir);
     let ino = init()?;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
@@ -115,19 +115,19 @@ pub struct TreeBurst {
     pub rescan: bool,
     /// The tree could not be watched (the first walk met the cap or the kernel's limit); nothing more
     /// comes after it. The walk runs on the watch's own thread, so this arrives after `watch_tree`
-    /// has already answered Ok (H1: the organizer calls it on the interface thread).
+    /// has already answered Ok (the organizer calls it on the interface thread).
     pub error: Option<String>,
 }
 
 /// More changed paths than this in one burst: looking at the tree again is cheaper (as on Windows).
 const MAX_PATHS: usize = 2048;
-/// After an overflow the tree is walked again at most this often (M4: a big tree with steady writes
+/// After an overflow the tree is walked again at most this often (a big tree with steady writes
 /// overflowed again during its own walk, and walked for ever).
 const WALK_EVERY: Duration = Duration::from_secs(1);
 
 /// Folders one tree watch may watch: half of the user's inotify limit
 /// (/proc/sys/fs/inotify/max_user_watches), so other programs and the folder views keep the rest.
-/// Also gives the limit as read (`None` when /proc could not be read), for the error text (L7).
+/// Also gives the limit as read (`None` when /proc could not be read), for the error text.
 /// ponytail: each tree watch takes this cap on its own, so several organizer rules on big trees
 /// can still reach the kernel's limit together (their later folders then fail with ENOSPC).
 fn max_watches() -> (usize, Option<usize>) {
@@ -147,7 +147,7 @@ struct Tree {
     partial: bool,
     /// The cap or the kernel's limit was what stopped it (reported as an error at the start).
     exhausted: bool,
-    /// The root was moved or deleted: nothing more is watched (L1: the paths would carry its old place).
+    /// The root was moved or deleted: nothing more is watched (the paths would carry its old place).
     dead: bool,
     /// An overflow asked for a new walk that has not run yet (it runs when the burst goes out).
     walk_due: bool,
@@ -168,7 +168,7 @@ impl Tree {
         while let Some(d) = stack.pop() {
             let Ok(c) = std::ffi::CString::new(d.as_os_str().as_bytes()) else { continue };
             // (only the root may be a link to a folder; nothing below it is followed, a folder that
-            // turned into a link between its event and this call neither: L3)
+            // turned into a link between its event and this call neither)
             let mask = if d == self.root { MASK } else { MASK | libc::IN_DONT_FOLLOW };
             let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), mask) };
             if wd < 0 {
@@ -186,7 +186,7 @@ impl Tree {
                 continue;
             }
             // A folder already watched gives back its watch and costs nothing; only a new one counts
-            // against the cap (M5: a tree of exactly `cap` folders was marked partial on its first re-walk).
+            // against the cap (a tree of exactly `cap` folders was marked partial on its first re-walk).
             if !self.dirs.contains_key(&wd) && self.dirs.len() >= self.cap {
                 unsafe { libc::inotify_rm_watch(self.fd, wd) };
                 if !self.exhausted {
@@ -211,8 +211,8 @@ impl Tree {
         met
     }
 
-    /// Walks the whole tree again. A walk that saw everything clears `partial` (M5: one ENOSPC made
-    /// every later burst a full rescan for ever) and lets go of watches it did not meet (L2: the
+    /// Walks the whole tree again. A walk that saw everything clears `partial` (one ENOSPC made
+    /// every later burst a full rescan for ever) and lets go of watches it did not meet (the
     /// IN_IGNORED of folders gone while events were lost never came, and they counted against the cap).
     fn walk(&mut self) {
         self.partial = false;
@@ -220,7 +220,15 @@ impl Tree {
         let root = self.root.clone();
         let met = self.add(&root, None);
         if !self.partial {
-            self.dirs.retain(|wd, _| met.contains(wd));
+            let fd = self.fd;
+            self.dirs.retain(|wd, _| {
+                let keep = met.contains(wd);
+                if !keep {
+                    // (still held by the kernel when its folder moved out unseen; EINVAL when already gone)
+                    unsafe { libc::inotify_rm_watch(fd, *wd) };
+                }
+                keep
+            });
         }
         self.last_walk = Some(Instant::now());
         self.walk_due = false;
@@ -252,8 +260,8 @@ impl Tree {
 /// `dir` and every folder below it watched with inotify (audit finding 10: the organizer's rules
 /// "with subfolders" were never told of a change). One watch per folder, up to half the inotify limit;
 /// new folders are watched as they come, folders moved away are let go.
-/// Answers at once: only the root is watched here, the walk of the tree runs on the watch's thread
-/// (H1), and a tree too big to watch says so later in a burst with `error`.
+/// Answers at once: only the root is watched here, the walk of the tree runs on the watch's thread,
+/// and a tree too big to watch says so later in a burst with `error`.
 pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeBurst) + Send + 'static) -> anyhow::Result<Watch> {
     let (cap, limit) = max_watches();
     watch_tree_capped(dir, debounce, cap, limit, on_change)
@@ -286,9 +294,13 @@ fn watch_tree_capped(dir: &Path, debounce: Duration, cap: usize, limit: Option<u
         {
             let mut g = t_emit.lock().unwrap();
             let t = &mut g.0;
-            // the walk an overflow asked for, at most once a second: the burst that piles up during
-            // one walk goes out with it and does not start another at once (M4)
-            if t.walk_due && !t.dead && t.last_walk.map_or(true, |w| w.elapsed() >= WALK_EVERY) {
+            // The walk an overflow (or a folder going from a partial tree) asked for, at most once a
+            // second: a big tree under steady writes overflowed again during its own walk and walked
+            // for ever. Waiting here holds the reader; the kernel keeps the events meanwhile.
+            if t.walk_due && !t.dead {
+                if let Some(left) = t.last_walk.map(|w| WALK_EVERY.saturating_sub(w.elapsed())) {
+                    std::thread::sleep(left);
+                }
                 t.walk();
             }
         }
@@ -319,7 +331,7 @@ fn tree_take(t: &mut Tree, seen: &mut HashSet<PathBuf>, b: &mut TreeBurst, e: &l
     }
     if e.wd == t.root_wd && e.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
         // The root went away or moved: its new place is not known, and every path built from the old
-        // one would be wrong (L1). One rescan, then nothing; the organizer sees the folder missing.
+        // one would be wrong. One rescan, then nothing; the organizer sees the folder missing.
         b.rescan = true;
         t.dead = true;
         let root = t.root.clone();
@@ -345,7 +357,11 @@ fn tree_take(t: &mut Tree, seen: &mut HashSet<PathBuf>, b: &mut TreeBurst, e: &l
             t.add(&path, Some(&mut paths));
         } else if e.mask & (libc::IN_MOVED_FROM | libc::IN_DELETE) != 0 {
             t.remove(&path);
+            // a partial tree may fit again once a folder is gone: walk it again to know
+            t.walk_due |= t.partial;
         }
+        // (the new folder may be the one past the cap)
+        b.rescan |= t.partial;
     }
     for p in paths {
         if b.rescan || b.paths.len() >= MAX_PATHS {
@@ -530,13 +546,19 @@ mod tests {
             let _ = tx.send(b);
         })
         .unwrap();
-        // (the tree is walked on the watch's thread after watch_tree answered: let that finish)
-        std::thread::sleep(Duration::from_millis(200));
 
-        // a file deep below
+        // a file deep below (written again until seen: the tree is walked on the watch's thread
+        // after watch_tree answered, so the first write may come before the folder's watch)
         let deep = d.join("a/b/c/deep.txt");
-        std::fs::write(&deep, b"x").unwrap();
-        let (paths, rescan) = gather_tree(&rx, |p| p.contains(&deep));
+        let end = Instant::now() + Duration::from_secs(5);
+        let (mut paths, mut rescan) = (Vec::new(), false);
+        while !paths.contains(&deep) && Instant::now() < end {
+            std::fs::write(&deep, b"x").unwrap();
+            if let Ok(b) = rx.recv_timeout(Duration::from_millis(200)) {
+                paths.extend(b.paths);
+                rescan |= b.rescan;
+            }
+        }
         assert!(!rescan && paths.contains(&deep), "{paths:?}");
 
         // a new folder, a file made in it at once (maybe before its watch), then another later
@@ -666,6 +688,31 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_tree_gives_paths_again_once_a_folder_is_gone() {
+        // the real thread: over the cap every burst is a rescan; a folder removed lets it fit again
+        let d = scratch("tree-refit");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        let (tx, rx) = channel();
+        let _w = watch_tree_capped(&d, Duration::from_millis(50), 3, None, move |b| {
+            let _ = tx.send(b);
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::create_dir(d.join("c")).unwrap(); // the 4th folder: not watched, the tree is partial
+        let b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(b.rescan && b.error.is_none());
+        std::fs::write(d.join("x.txt"), b"x").unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().rescan, "partial: a rescan");
+        std::fs::remove_dir(d.join("c")).unwrap();
+        let _ = rx.recv_timeout(Duration::from_secs(5)).unwrap(); // the removal (walks again as it goes out)
+        let late = d.join("a/b/late.txt");
+        std::fs::write(&late, b"x").unwrap();
+        let (paths, rescan) = gather_tree(&rx, |p| p.contains(&late));
+        assert!(!rescan && paths.contains(&late), "{paths:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_walk_lets_go_of_watches_whose_ignored_event_was_lost() {
         let d = scratch("tree-stale");
         std::fs::create_dir_all(d.join("a")).unwrap();
@@ -699,7 +746,7 @@ mod tests {
         std::fs::create_dir_all(d.join("a/b")).unwrap();
         std::fs::create_dir_all(d.join("c")).unwrap();
         let (tx, rx) = channel();
-        // over the cap: Ok at once (the walk is the thread's), the error comes as a burst (H1)
+        // over the cap: Ok at once (the walk is the thread's), the error comes as a burst
         let _w = watch_tree_capped(&d, Duration::from_millis(50), 2, Some(1234), move |b| {
             let _ = tx.send(b);
         })
@@ -707,7 +754,7 @@ mod tests {
         let b = rx.recv_timeout(Duration::from_secs(5)).expect("the error burst");
         let err = b.error.expect("an error");
         assert!(err.contains("max_user_watches = 1234"), "{err}");
-        // the limit not read: the text does not make one up (L7)
+        // the limit not read: the text does not make one up
         let (tx, rx) = channel();
         let _w = watch_tree_capped(&d, Duration::from_millis(50), 2, None, move |b| {
             let _ = tx.send(b);
